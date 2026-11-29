@@ -126,6 +126,23 @@ namespace ego_planner
     return true;
   }
 
+  double EGOPlannerManager::localKnotInterval() const
+  {
+    return pp_.ctrl_pt_dist / pp_.max_vel_ * 1.5;
+  }
+
+  bool EGOPlannerManager::canReuseLocalTrajectory(double elapsed) const
+  {
+    if (local_data_.start_time_.nanoseconds() == 0)
+      return false;
+
+    const double duration = local_data_.duration_;
+    const double next_sample = elapsed + localKnotInterval();
+    return std::isfinite(elapsed) && elapsed >= 0.0 &&
+           std::isfinite(duration) && elapsed < duration &&
+           next_sample > elapsed && next_sample < duration + 1e-3;
+  }
+
   bool EGOPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
                                         Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed)
@@ -146,10 +163,8 @@ namespace ego_planner
     rclcpp::Time t_start = rclcpp::Clock().now();
     rclcpp::Duration t_init(0, 0), t_opt(0, 0), t_refine(0, 0);
 
-    /*** STEP 1: INIT
-    根据起始点和目标点的距离计算首个时间步长ts,向量的模大于0.1则用1.5倍否则用5倍
-    ***/
-    double ts = (start_pt - local_target_pt).norm() > 0.1 ? pp_.ctrl_pt_dist / pp_.max_vel_ * 1.5 : pp_.ctrl_pt_dist / pp_.max_vel_ * 5; // pp_.ctrl_pt_dist / pp_.max_vel_ is too tense, and will surely exceed the acc/vel limits
+    // STEP 1: INIT. Leave room for acceleration and velocity limits.
+    double ts = localKnotInterval();
     vector<Eigen::Vector3d> point_set, start_end_derivatives;
     static bool flag_first_call = true, flag_force_polynomial = false;
     bool flag_regenerate = false;
@@ -225,23 +240,28 @@ namespace ego_planner
       else // Initial path generated from previous trajectory.
       {
 
-        double t;
-        double t_cur = (rclcpp::Clock().now() - local_data_.start_time_).seconds();
+        const double t_cur = (rclcpp::Clock().now() - local_data_.start_time_).seconds();
+        if (!canReuseLocalTrajectory(t_cur))
+          return false;
 
-        vector<double> pseudo_arc_length;
-        vector<Eigen::Vector3d> segment_point;
-        pseudo_arc_length.push_back(0.0);
-        for (t = t_cur; t < local_data_.duration_ + 1e-3; t += ts)
-        {
-          segment_point.push_back(local_data_.position_traj_.evaluateDeBoorT(t));
-          if (t > t_cur)
-          {
-            pseudo_arc_length.push_back((segment_point.back() - segment_point[segment_point.size() - 2]).norm() + pseudo_arc_length.back());
-          }
-        }
+        vector<double> pseudo_arc_length{0.0};
+        vector<Eigen::Vector3d> segment_point{local_data_.position_traj_.evaluateDeBoorT(t_cur)};
+        const auto append_sample = [&](const Eigen::Vector3d &point) {
+          pseudo_arc_length.push_back(pseudo_arc_length.back() + (point - segment_point.back()).norm());
+          segment_point.push_back(point);
+        };
+
+        double t;
+        for (t = t_cur + ts; t < local_data_.duration_ + 1e-3; t += ts)
+          append_sample(local_data_.position_traj_.evaluateDeBoorT(t));
         t -= ts;
 
+        if (segment_point.size() < 2 || !std::isfinite(pseudo_arc_length.back()))
+          return false;
+
         double poly_time = (local_data_.position_traj_.evaluateDeBoorT(t) - local_target_pt).norm() / pp_.max_vel_ * 2;
+        if (!std::isfinite(poly_time))
+          return false;
         if (poly_time > ts)
         {
           PolynomialTraj gl_traj = PolynomialTraj::one_segment_traj_gen(local_data_.position_traj_.evaluateDeBoorT(t),
@@ -250,20 +270,11 @@ namespace ego_planner
                                                                         local_target_pt, local_target_vel, Eigen::Vector3d::Zero(), poly_time);
 
           for (t = ts; t < poly_time; t += ts)
-          {
-            if (!pseudo_arc_length.empty())
-            {
-              segment_point.push_back(gl_traj.evaluate(t));
-              pseudo_arc_length.push_back((segment_point.back() - segment_point[segment_point.size() - 2]).norm() + pseudo_arc_length.back());
-            }
-            else
-            {
-              RCLCPP_ERROR(rclcpp::get_logger("ego_planner"), "pseudo_arc_length is empty, return!");
-              continous_failures_count_++;
-              return false;
-            }
-          }
+            append_sample(gl_traj.evaluate(t));
         }
+
+        if (!std::isfinite(pseudo_arc_length.back()) || pseudo_arc_length.back() <= 0.0)
+          return false;
 
         double sample_length = 0;
         double cps_dist = pp_.ctrl_pt_dist * 1.5; // cps_dist will be divided by 1.5 in the next
@@ -274,7 +285,7 @@ namespace ego_planner
           point_set.clear();
           sample_length = 0;
           id = 0;
-          while ((id <= pseudo_arc_length.size() - 2) && sample_length <= pseudo_arc_length.back())
+          while (id + 1 < pseudo_arc_length.size() && sample_length <= pseudo_arc_length.back())
           {
             if (sample_length >= pseudo_arc_length[id] && sample_length < pseudo_arc_length[id + 1])
             {

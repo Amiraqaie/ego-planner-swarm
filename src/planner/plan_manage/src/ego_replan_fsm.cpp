@@ -868,11 +868,18 @@ namespace ego_planner
   bool EGOReplanFSM::planFromCurrentTraj(const int trial_times /*=1*/)
   {
 
-    LocalTrajData *info = &planner_manager_->local_data_;
-    // ros::Time time_now = ros::Time::now();
-    auto time_now = rclcpp::Clock().now();
-    // double t_cur = (time_now - info->start_time_).toSec();
-    double t_cur = (time_now - info->start_time_).seconds();
+    const auto *info = &planner_manager_->local_data_;
+    const auto elapsed = [info] {
+      return (rclcpp::Clock().now() - info->start_time_).seconds();
+    };
+    const auto replan_from_odometry = [this, trial_times] {
+      RCLCPP_INFO(node_->get_logger(), "Previous local spline has expired or has insufficient samples. Replanning from odometry.");
+      return planFromGlobalTraj(trial_times);
+    };
+
+    const double t_cur = elapsed();
+    if (!planner_manager_->canReuseLocalTrajectory(t_cur))
+      return replan_from_odometry();
 
     start_pt_ = info->position_traj_.evaluateDeBoorT(t_cur);
     start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
@@ -882,6 +889,9 @@ namespace ego_planner
 
     if (!success)
     {
+      if (have_target_ && !planner_manager_->canReuseLocalTrajectory(elapsed()))
+        return replan_from_odometry();
+
       success = callReboundReplan(true, false);
       if (!success)
       {
