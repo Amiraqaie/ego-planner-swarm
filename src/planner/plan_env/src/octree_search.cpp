@@ -152,13 +152,16 @@ public:
     escape_ = exact && confidence(start_key_) == Unknown && !inflated(dense_start_);
   }
 
+  bool admissibleEndpoints(bool exact)
+  {
+    const auto start_confidence = confidence(start_key_);
+    if (inflated(dense_start_) || (start_confidence != Free && !escape_))
+      return false;
+    return !exact || (confidence(goal_key_) == Free && map_.isKnownFreePosition(goal_));
+  }
+
   bool run(std::vector<Point> &raw, bool exact, bool &limited)
   {
-    if (exact && (!validKey(goal_key_) || confidence(goal_key_) != Free ||
-                  !map_.isKnownFreePosition(goal_)))
-      return false;
-    if (confidence(start_key_) == Blocked || inflated(dense_start_))
-      return false;
     const Cell start_region = containing(start_key_, preferred_);
     if (validKey(goal_key_) && start_region == containing(goal_key_, preferred_) &&
         (goal_ - start_).norm() <= map_.mp_.free_astar_max_seg_ && accepted(start_region))
@@ -617,11 +620,12 @@ bool GridMap::searchOctreePath(const Point &start, const Point &goal, std::vecto
   OctreeSearch search(*this, tree, start, goal, deadline, exact);
   std::vector<Point> raw;
   bool limited = false;
-  bool reached = search.run(raw, exact, limited);
+  const bool admissible = search.admissibleEndpoints(exact);
+  bool reached = admissible && search.run(raw, exact, limited);
   bool fallback = false;
   const auto edge_cost = [&](const Point &a, const Point &b) { return search.segment(a, b); };
   const int remaining_nodes = mp_.free_astar_max_nodes_ - search.expanded();
-  if (!reached && global_octree_fallback_ && remaining_nodes > 0 && Clock::now() < deadline)
+  if (admissible && !reached && global_octree_fallback_ && remaining_nodes > 0 && Clock::now() < deadline)
   {
     fallback = true;
     std::vector<Point> fallback_raw, fallback_path;
