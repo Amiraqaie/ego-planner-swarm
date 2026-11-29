@@ -253,6 +253,7 @@ std::pair<double, double> calculate_yaw(double t_cur, Eigen::Vector3d &pos, rclc
 void cmdCallback()
 {
   px4_offboard_.poll();
+  const auto offboard_generation = px4_offboard_.generation();
   if (!receive_traj_ || !px4_offboard_.ready())
     return;
 
@@ -324,7 +325,8 @@ void cmdCallback()
 
   last_yaw_ = cmd.yaw;
 
-  pos_cmd_pub->publish(cmd);
+  if (!px4_offboard_.publishIfCurrent(offboard_generation, true, [&] { pos_cmd_pub->publish(cmd); }))
+    px4_offboard_.poll();
 }
 
 int main(int argc, char **argv)

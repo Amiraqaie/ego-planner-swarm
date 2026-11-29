@@ -42,6 +42,11 @@ if(BUILD_TESTING)
   # a copyright and license is added to all source files
   set(ament_cmake_cpplint_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
+
+  add_executable(px4_offboard_thread_test test/px4_offboard_thread_test.cpp)
+  target_include_directories(px4_offboard_thread_test PRIVATE include)
+  ament_target_dependencies(px4_offboard_thread_test rclcpp px4_msgs)
+  add_test(NAME px4_offboard_thread COMMAND px4_offboard_thread_test)
 endif()
 
 include_directories(

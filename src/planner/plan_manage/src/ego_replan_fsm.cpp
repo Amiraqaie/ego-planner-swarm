@@ -233,6 +233,8 @@ namespace ego_planner
   void EGOReplanFSM::planNextWaypoint(const Eigen::Vector3d next_wp, bool restart, bool exact)
   {
     bool success = planGlobalRoute(next_wp, exact);
+    if (px4_offboard_.poll())
+      return;
     if (success)
     {
       exact_global_goal_ = exact;
@@ -657,7 +659,7 @@ namespace ego_planner
 
             publishSwarmTrajs(true);
           }
-          else
+          else if (have_target_)
           {
             RCLCPP_ERROR(node_->get_logger(), "Failed to generate the first trajectory!!!");
             changeFSMExecState(SEQUENTIAL_START, "FSM");
@@ -682,7 +684,7 @@ namespace ego_planner
         flag_escape_emergency_ = true;
         publishSwarmTrajs(false);
       }
-      else
+      else if (have_target_)
       {
         if (continously_called_times_ > 200)
         {
@@ -706,7 +708,7 @@ namespace ego_planner
         changeFSMExecState(EXEC_TRAJ, "FSM");
         publishSwarmTrajs(false);
       }
-      else
+      else if (have_target_)
       {
         static rclcpp::Time last_route_time(0, 0, RCL_SYSTEM_TIME);
         const rclcpp::Time now_t = rclcpp::Clock().now();
@@ -717,6 +719,8 @@ namespace ego_planner
         {
           last_route_time = now_t;
           planGlobalRoute(end_pt_, exact_global_goal_);
+          if (px4_offboard_.poll())
+            break;
         }
 
         if (continously_called_times_ > 200)   // give up instead of retrying forever
@@ -753,7 +757,10 @@ namespace ego_planner
         if (globalPathBlocked())
         {
           RCLCPP_WARN(node_->get_logger(), "Global path blocked, re-routing");
-          if (planGlobalRoute(end_pt_, exact_global_goal_))
+          const bool routed = planGlobalRoute(end_pt_, exact_global_goal_);
+          if (px4_offboard_.poll())
+            break;
+          if (routed)
           {
             have_new_target_ = true;
             changeFSMExecState(REPLAN_TRAJ, "GLOBAL");
@@ -848,7 +855,7 @@ namespace ego_planner
     else
       flag_random_poly_init = true;
 
-    for (int i = 0; i < trial_times; i++)
+    for (int i = 0; i < trial_times && have_target_; i++)
     {
       if (callReboundReplan(true, flag_random_poly_init))
       {
@@ -965,6 +972,8 @@ namespace ego_planner
         }
         else
         {
+          if (!have_target_)
+            return;  // Offboard cancellation already reset the FSM.
           if (t - t_cur < emergency_time_) // 0.8s of emergency time
           {
             RCLCPP_WARN(node_->get_logger(), "Suddenly discovered obstacles. emergency stop! time=%f", t - t_cur);
@@ -988,10 +997,15 @@ namespace ego_planner
   bool EGOReplanFSM::callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj)
   {
 
+    if (px4_offboard_.poll() || !have_target_)
+      return false;
+    const auto offboard_generation = px4_offboard_.generation();
     getLocalTarget();
 
     bool plan_and_refine_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
+    if (px4_offboard_.poll())
+      return false;
     have_new_target_ = false;
 
     cout << "refine_success=" << plan_and_refine_success << endl;
@@ -1027,7 +1041,11 @@ namespace ego_planner
       }
 
       /* 1. publish traj to traj_server */
-      bspline_pub_->publish(bspline);
+      if (!px4_offboard_.publishIfCurrent(offboard_generation, false, [&] { bspline_pub_->publish(bspline); }))
+      {
+        px4_offboard_.poll();
+        return false;
+      }
     }
 
     return plan_and_refine_success;
