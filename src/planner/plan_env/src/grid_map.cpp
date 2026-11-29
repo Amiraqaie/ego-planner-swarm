@@ -479,6 +479,27 @@ float GridMap::segmentCost(const Eigen::Vector3d &a, const Eigen::Vector3d &b, b
   return len * mp_.resolution_inv_ * (1.0 + penalty / samples);
 }
 
+GridMap::Ptr GridMap::planningSnapshot() const
+{
+  auto snapshot = std::make_shared<GridMap>();
+  snapshot->mp_ = mp_;
+  snapshot->md_.occupancy_buffer_ = md_.occupancy_buffer_;
+  snapshot->md_.occupancy_buffer_inflate_ = md_.occupancy_buffer_inflate_;
+  snapshot->md_.free_buffer_ = md_.free_buffer_;
+  snapshot->md_.has_cloud_ = md_.has_cloud_;
+  snapshot->clearance_cost_ = clearance_cost_;
+  snapshot->octree_snapshot_ = std::atomic_load(&octree_snapshot_);
+  snapshot->global_octree_enabled_ = global_octree_enabled_;
+  snapshot->global_octree_adaptive_ = global_octree_adaptive_;
+  snapshot->global_octree_fallback_ = global_octree_fallback_;
+  snapshot->global_octree_depth_ = global_octree_depth_;
+  snapshot->global_octree_max_depth_ = global_octree_max_depth_;
+  snapshot->global_octree_free_probability_ = global_octree_free_probability_;
+  snapshot->node_ = node_;
+  snapshot->global_octree_markers_ = global_octree_markers_;
+  return snapshot;
+}
+
 bool GridMap::searchFreePath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
                              std::vector<Eigen::Vector3d> &path, bool exact,
                              std::chrono::steady_clock::time_point deadline,

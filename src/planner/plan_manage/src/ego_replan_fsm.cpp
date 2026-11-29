@@ -232,87 +232,138 @@ namespace ego_planner
 
   void EGOReplanFSM::planNextWaypoint(const Eigen::Vector3d next_wp, bool restart, bool exact)
   {
-    bool success = planGlobalRoute(next_wp, exact);
-    if (px4_offboard_.poll())
-      return;
-    if (success)
+    requestGlobalReference({next_wp, restart, exact, false});
+  }
+
+  void EGOReplanFSM::requestGlobalReference(GlobalRequest request)
+  {
+    global_job_superseded_ = global_job_.valid();
+    pending_global_goal_ = std::move(request);
+    pollGlobalReference();
+  }
+
+  void EGOReplanFSM::pollGlobalReference()
+  {
+    if (global_job_.valid())
     {
-      exact_global_goal_ = exact;
-      end_pt_ = next_wp;
+      if (global_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready ||
+          (pending_global_goal_ && !global_job_superseded_ && exec_state_ == EMERGENCY_STOP))
+        return;
 
-      auto &reference = planner_manager_->global_data_;
-      vector<Eigen::Vector3d> global_path;
-      if (reference.hasGridRoute() && !reference.hasSmoothReference())
+      std::optional<GlobalTrajData> route;
+      try
       {
-        global_path = reference.usesSimplifiedReference() ? reference.simplified_route_ : reference.raw_route_;
+        route = global_job_.get();
       }
-      else
+      catch (const std::exception &error)
       {
-        constexpr double step_size_t = 0.1;
-        for (double t = 0.0; t < reference.global_duration_; t += step_size_t)
-          global_path.push_back(reference.referencePosition(t));
-        global_path.push_back(reference.referencePosition(reference.global_duration_));
+        RCLCPP_ERROR(node_->get_logger(), "Global planning worker failed: %s", error.what());
       }
+      if (px4_offboard_.poll())
+        return;
 
-      end_vel_.setZero();
-      have_target_ = true;
-      have_new_target_ = true;   // forces polynomial init in reboundReplan
-
-      // Internal preset waypoint advances share the original goal identity.
-      const bool new_goal = restart || exec_state_ == WAIT_TARGET || exec_state_ == INIT;
-      if (new_goal)
+      if (pending_global_goal_ && !global_job_superseded_)
       {
-        auto &last_traj_id = planner_manager_->local_data_.traj_id_;
-        // Reserve a unique reference even when this goal never produces a spline.
-        if (px4_offboard_.enabled())
-          ++last_traj_id;
-        goal_reference_traj_id_ = last_traj_id;
+        const auto request = *pending_global_goal_;
+        pending_global_goal_.reset();
+        if (request.reroute && !have_target_)
+          return;
 
-        if (restart || px4_offboard_.enabled())
-        {
-          std_msgs::msg::Int32 goal_notice;
-          goal_notice.data = goal_reference_traj_id_;
-          new_goal_pub_->publish(goal_notice);
-        }
+        const char *reason = "no valid global B-spline produced; see global planner diagnostics";
+        if (route && planner_manager_->validateGlobalReference(*route, &reason))
+          activateGlobalReference(request, std::move(*route));
+        else
+          RCLCPP_WARN(node_->get_logger(), "Global goal (%.3f, %.3f, %.3f) rejected: %s",
+                      request.goal.x(), request.goal.y(), request.goal.z(), reason);
       }
+    }
 
-      if (restart)
+    if (!pending_global_goal_)
+      return;
+
+    const auto request = *pending_global_goal_;
+    try
+    {
+      auto map = planner_manager_->grid_map_->planningSnapshot();
+      auto swarm = planner_manager_->swarm_trajs_buf_;
+      global_job_ = std::async(std::launch::async,
+          [manager = planner_manager_.get(), map = std::move(map), swarm = std::move(swarm),
+           start = odom_pos_, velocity = odom_vel_, request, use_astar = use_astar_global_]() mutable {
+            return manager->buildGlobalReference(map, std::move(swarm), start, velocity,
+                                                 request.goal, request.exact, use_astar);
+          });
+      global_job_superseded_ = false;
+      RCLCPP_INFO(node_->get_logger(), "Waiting for a validated global B-spline for (%.3f, %.3f, %.3f)",
+                  request.goal.x(), request.goal.y(), request.goal.z());
+    }
+    catch (const std::exception &error)
+    {
+      pending_global_goal_.reset();
+      RCLCPP_ERROR(node_->get_logger(), "Global goal rejected: could not start planning worker: %s", error.what());
+    }
+  }
+
+  void EGOReplanFSM::activateGlobalReference(const GlobalRequest &request, GlobalTrajData route)
+  {
+    auto &reference = planner_manager_->global_data_;
+    reference = std::move(route);
+    exact_global_goal_ = request.exact;
+    end_pt_ = reference.referencePosition(reference.global_duration_);
+    end_vel_.setZero();
+    have_target_ = true;
+    have_new_target_ = true;
+
+    RCLCPP_INFO(node_->get_logger(), "Validated global B-spline accepted for (%.3f, %.3f, %.3f)",
+                end_pt_.x(), end_pt_.y(), end_pt_.z());
+
+    // Internal preset waypoint advances and reroutes keep the goal identity.
+    const bool new_goal = !request.reroute &&
+        (request.restart || exec_state_ == WAIT_TARGET || exec_state_ == INIT);
+    if (new_goal)
+    {
+      auto &last_traj_id = planner_manager_->local_data_.traj_id_;
+      if (px4_offboard_.enabled())
+        ++last_traj_id;
+      goal_reference_traj_id_ = last_traj_id;
+
+      if (request.restart || px4_offboard_.enabled())
       {
-        pending_swarm_publish_.reset();
-        // A zero start time disables collision checks against the old trajectory.
-        planner_manager_->local_data_.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
-        flag_escape_emergency_ = true;
+        std_msgs::msg::Int32 goal_notice;
+        goal_notice.data = goal_reference_traj_id_;
+        new_goal_pub_->publish(goal_notice);
+      }
+    }
 
-        // GEN_NEW_TRAJ plans from the latest odometry.
-        changeFSMExecState(GEN_NEW_TRAJ, "NEW_GOAL");
-      }
-      else if (exec_state_ == WAIT_TARGET)
-      {
-        changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
-      }
-      else
-      {
-        while (exec_state_ != EXEC_TRAJ)
-        {
-          rclcpp::spin_some(node_);
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        changeFSMExecState(REPLAN_TRAJ, "TRIG");
-      }
-
-      visualization_->displayGlobalPathList(global_path, 0.1, 0);
+    if (request.restart)
+    {
+      pending_swarm_publish_.reset();
+      planner_manager_->local_data_.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
+      flag_escape_emergency_ = true;
+      changeFSMExecState(GEN_NEW_TRAJ, "NEW_GOAL");
+    }
+    else if (exec_state_ == WAIT_TARGET || exec_state_ == INIT)
+    {
+      changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
     }
     else
     {
-      RCLCPP_ERROR(node_->get_logger(), "Unable to generate global trajectory!");
+      changeFSMExecState(REPLAN_TRAJ, "GLOBAL");
     }
+
+    vector<Eigen::Vector3d> global_path;
+    constexpr double step_size_t = 0.1;
+    for (double t = 0.0; t < reference.global_duration_; t += step_size_t)
+      global_path.push_back(reference.referencePosition(t));
+    global_path.push_back(end_pt_);
+    visualization_->displayGlobalPathList(global_path, 0.1, 0);
   }
-  
+
   void EGOReplanFSM::triggerCallback(const std::shared_ptr<const geometry_msgs::msg::PoseStamped> &msg)
   {
     px4_offboard_.poll();
     have_trigger_ = true;
-    if (px4_offboard_.enabled() && exec_state_ == WAIT_TARGET && !have_target_ && !wps_.empty())
+    if (px4_offboard_.enabled() && exec_state_ == WAIT_TARGET && !have_target_ &&
+        !pending_global_goal_ && !wps_.empty())
     {
       wp_id_ = 0;
       planNextWaypoint(wps_[wp_id_]);
@@ -600,6 +651,7 @@ namespace ego_planner
     have_target_ = false;
     have_new_target_ = false;
     have_trigger_ = false;
+    pending_global_goal_.reset();
     pending_swarm_publish_.reset();
     planner_manager_->local_data_.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
     if (exec_state_ != INIT)
@@ -610,6 +662,7 @@ namespace ego_planner
   {
     exec_timer_->cancel(); // To avoid blockage
     px4_offboard_.poll();
+    pollGlobalReference();
 
     static int fsm_num = 0;
     fsm_num++;
@@ -712,18 +765,16 @@ namespace ego_planner
       {
         static rclcpp::Time last_route_time(0, 0, RCL_SYSTEM_TIME);
         const rclcpp::Time now_t = rclcpp::Clock().now();
-        if (use_astar_global_ &&
+        if (!pending_global_goal_ && use_astar_global_ &&
             planner_manager_->grid_map_->useFreeSpaceOnly() &&
             continously_called_times_ % 5 == 0 &&
             (now_t - last_route_time).seconds() > 1.0)
         {
           last_route_time = now_t;
-          planGlobalRoute(end_pt_, exact_global_goal_);
-          if (px4_offboard_.poll())
-            break;
+          requestGlobalReference({end_pt_, false, exact_global_goal_, true});
         }
 
-        if (continously_called_times_ > 200)   // give up instead of retrying forever
+        if (!pending_global_goal_ && continously_called_times_ > 200)   // give up instead of retrying forever
         {
           RCLCPP_ERROR(node_->get_logger(), "Replan keeps failing, dropping the goal. Send a new goal.");
           have_target_ = false;
@@ -751,21 +802,14 @@ namespace ego_planner
       }
 
       static int blk_cnt = 0;
-      if (use_astar_global_ && planner_manager_->grid_map_->useFreeSpaceOnly() && ++blk_cnt >= 50)
+      if (!pending_global_goal_ && use_astar_global_ &&
+          planner_manager_->grid_map_->useFreeSpaceOnly() && ++blk_cnt >= 50)
       {
         blk_cnt = 0;
         if (globalPathBlocked())
         {
           RCLCPP_WARN(node_->get_logger(), "Global path blocked, re-routing");
-          const bool routed = planGlobalRoute(end_pt_, exact_global_goal_);
-          if (px4_offboard_.poll())
-            break;
-          if (routed)
-          {
-            have_new_target_ = true;
-            changeFSMExecState(REPLAN_TRAJ, "GLOBAL");
-            break;
-          }
+          requestGlobalReference({end_pt_, false, exact_global_goal_, true});
         }
       }
       /* determine if need to replan */
@@ -777,7 +821,7 @@ namespace ego_planner
       Eigen::Vector3d pos = info->position_traj_.evaluateDeBoorT(t_cur);
 
       /* && (end_pt_ - pos).norm() < 0.5 */
-      if ((target_type_ == TARGET_TYPE::PRESET_TARGET) &&
+      if (!pending_global_goal_ && (target_type_ == TARGET_TYPE::PRESET_TARGET) &&
           (wp_id_ < waypoint_num_ - 1) &&
           (end_pt_ - pos).norm() < no_replan_thresh_)
       {
@@ -791,7 +835,7 @@ namespace ego_planner
           have_target_ = false;
           have_trigger_ = false;
 
-          if (target_type_ == TARGET_TYPE::PRESET_TARGET)
+          if (!pending_global_goal_ && target_type_ == TARGET_TYPE::PRESET_TARGET)
           {
             wp_id_ = 0;
             planNextWaypoint(wps_[wp_id_]);
@@ -823,7 +867,7 @@ namespace ego_planner
       else
       {
         if (enable_fail_safe_ && odom_vel_.norm() < 0.1)
-          changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+          changeFSMExecState(have_target_ ? GEN_NEW_TRAJ : WAIT_TARGET, "FSM");
       }
 
       flag_escape_emergency_ = false;
@@ -1007,7 +1051,7 @@ namespace ego_planner
   bool EGOReplanFSM::callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj)
   {
 
-    if (px4_offboard_.poll() || !have_target_)
+    if (px4_offboard_.poll() || !have_target_ || !planner_manager_->global_data_.hasSmoothReference())
       return false;
     const auto offboard_generation = px4_offboard_.generation();
     getLocalTarget();
@@ -1275,51 +1319,6 @@ namespace ego_planner
       plan.poses.push_back(waypoint);
     }
     return plan;
-  }
-
-  bool EGOReplanFSM::planGlobalRoute(const Eigen::Vector3d &goal, bool exact)
-  {
-    auto map = planner_manager_->grid_map_;
-    if (use_astar_global_ && map->useFreeSpaceOnly())
-    {
-      std::vector<Eigen::Vector3d> path, raw;
-      const bool reached = map->searchFreePath(odom_pos_, goal, path, exact,
-          std::chrono::steady_clock::time_point::max(), nullptr, &raw);
-      if (exact && !reached)
-      {
-        RCLCPP_WARN(node_->get_logger(), "3D goal is no longer reachable through known free space.");
-        return false;
-      }
-      if (!reached && path.size() >= 2 && (path.back() - odom_pos_).norm() < 0.5)
-      {
-        RCLCPP_ERROR(node_->get_logger(),
-                     "Drone is boxed in (start blocked or no free cells around it). Move it to open space.");
-        return false;
-      }
-      if (path.size() >= 2)
-      {
-        if (!reached)
-          RCLCPP_WARN(node_->get_logger(),
-                      "Goal not reachable through known free space, routing to the closest reachable point");
-        std::vector<Eigen::Vector3d> wps(path.begin() + 1, path.end());
-        if (planner_manager_->planGlobalTrajWaypoints(
-                odom_pos_, odom_vel_, Eigen::Vector3d::Zero(),
-                wps, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), raw))
-        {
-          RCLCPP_INFO(node_->get_logger(), "Free-space A* route: %zu waypoints", wps.size());
-          return true;
-        }
-      }
-      if (exact || map->usesGlobalOctree())
-      {
-        RCLCPP_WARN(node_->get_logger(), "No usable connected global route through confident free space");
-        return false;
-      }
-      RCLCPP_WARN(node_->get_logger(), "Free-space A* failed, using straight line");
-    }
-    return planner_manager_->planGlobalTraj(
-        odom_pos_, odom_vel_, Eigen::Vector3d::Zero(),
-        goal, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
   }
 
   bool EGOReplanFSM::globalPathBlocked()

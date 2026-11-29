@@ -240,6 +240,8 @@ public:
   float segmentCost(const Eigen::Vector3d &a, const Eigen::Vector3d &b, bool known_free,
                     const Eigen::Vector3i *escape_voxel = nullptr);
   typedef std::shared_ptr<GridMap> Ptr;
+  // Call from the map callback group before handing planning to a worker.
+  Ptr planningSnapshot() const;
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 

@@ -32,17 +32,17 @@ namespace ego_planner
                        Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed = true);
     bool canReuseLocalTrajectory(double elapsed) const;
     bool EmergencyStop(Eigen::Vector3d stop_pos);
-    bool planGlobalTraj(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
-                        const Eigen::Vector3d &end_pos, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc);
-    bool planGlobalTrajWaypoints(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
-                                 const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc,
-                                 const std::vector<Eigen::Vector3d> &raw_route);
+    std::optional<GlobalTrajData> buildGlobalReference(
+        const GridMap::Ptr &map, SwarmTrajData swarm,
+        const Eigen::Vector3d &start, const Eigen::Vector3d &velocity,
+        const Eigen::Vector3d &goal, bool exact, bool use_astar);
+    bool validateGlobalReference(GlobalTrajData &route, const char **reason);
 
     bool adaptiveGlobalSplineEnabled() const { return global_spline_adaptive_enabled_; }
 
     void initPlanModules(rclcpp::Node::SharedPtr &node, PlanningVisualization::Ptr vis = NULL);
 
-    void deliverTrajToOptimizer(void) { bspline_optimizer_->setSwarmTrajs(&swarm_trajs_buf_); global_optimizer_->setSwarmTrajs(&swarm_trajs_buf_); };
+    void deliverTrajToOptimizer(void) { bspline_optimizer_->setSwarmTrajs(&swarm_trajs_buf_); };
 
     void setDroneIdtoOpt(void) { bspline_optimizer_->setDroneId(pp_.drone_id); global_optimizer_->setDroneId(pp_.drone_id); }
 
@@ -78,10 +78,14 @@ namespace ego_planner
     int continous_failures_count_{0};
 
     bool sampleTrackingReference(std::vector<Eigen::Vector3d> &points);
-    bool validateGlobalSpline(UniformBspline &spline, double begin, double end,
+    bool validateGlobalSpline(GridMap &map, UniformBspline &spline, double begin, double end,
                               std::chrono::steady_clock::time_point deadline, const char **reason = nullptr);
-    bool optimizeGlobalSpline(GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
+    bool optimizeGlobalSpline(GridMap &map, GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
                               const vector<Eigen::Vector3d> &derivatives);
+    bool fitGlobalRoute(GridMap &map, GlobalTrajData &route,
+                        const Eigen::Vector3d &start, const Eigen::Vector3d &velocity,
+                        const vector<Eigen::Vector3d> &waypoints,
+                        const vector<Eigen::Vector3d> &raw_route);
     bool sampleGridRoute(const Eigen::Vector3d &start, const Eigen::Vector3d &end,
                          vector<Eigen::Vector3d> &samples);
 

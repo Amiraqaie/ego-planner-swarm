@@ -25,6 +25,7 @@
 #include "traj_utils/msg/data_disp.hpp"
 #include "ego_planner/planner_manager.h"
 #include "traj_utils/planning_visualization.h"
+#include <future>
 #include <std_msgs/msg/int32.hpp>
 
 using std::vector;
@@ -92,6 +93,17 @@ namespace ego_planner
     int64_t goal_reference_traj_id_ = 0;
     std::optional<bool> pending_swarm_publish_;
 
+    struct GlobalRequest
+    {
+      Eigen::Vector3d goal;
+      bool restart;
+      bool exact;
+      bool reroute;
+    };
+    std::optional<GlobalRequest> pending_global_goal_;
+    std::future<std::optional<GlobalTrajData>> global_job_;
+    bool global_job_superseded_ = false;
+
     void cancelOffboardGoal();
 
     /* ROS utils */
@@ -131,7 +143,9 @@ namespace ego_planner
     void readGivenWps();
     void planNextWaypoint(const Eigen::Vector3d next_wp, bool restart = false, bool exact = false);
     void getLocalTarget();
-    bool planGlobalRoute(const Eigen::Vector3d &goal, bool exact);
+    void requestGlobalReference(GlobalRequest request);
+    void pollGlobalReference();
+    void activateGlobalReference(const GlobalRequest &request, GlobalTrajData route);
     nav_msgs::msg::Path previewGoal(const geometry_msgs::msg::PoseStamped &goal,
                                     double tolerance, std::string &rejection_reason,
                                     std::string &frontier_status, uint8_t *suggestion_type = nullptr);

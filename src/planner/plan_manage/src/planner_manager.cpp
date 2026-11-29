@@ -41,7 +41,7 @@ namespace ego_planner
         global_spline_max_samples_ < 7 || global_spline_max_samples_ > 256 ||
         !std::isfinite(global_spline_turn_weight_) || global_spline_turn_weight_ < 0.0 || global_spline_turn_weight_ > 10.0 ||
         global_spline_retime_retries_ < 0 || global_spline_retime_retries_ > 5 ||
-        global_spline_budget_ms_ < 1 || global_spline_budget_ms_ > 50)
+        global_spline_budget_ms_ < 1 || global_spline_budget_ms_ > 3000)
       throw std::invalid_argument("Invalid global spline sampling, retiming or budget parameters");
 
     local_data_.traj_id_ = 0;
@@ -57,8 +57,6 @@ namespace ego_planner
 
     global_optimizer_ = std::make_unique<BsplineOptimizer>();
     global_optimizer_->setParam(node);
-    global_optimizer_->setEnvironment(grid_map_, obj_predictor_);
-    global_optimizer_->a_star_ = std::make_shared<AStar>(grid_map_);
 
     visualization_ = vis;
   }
@@ -629,7 +627,7 @@ namespace ego_planner
   }
   }
 
-  bool EGOPlannerManager::validateGlobalSpline(UniformBspline &spline, double begin, double end,
+  bool EGOPlannerManager::validateGlobalSpline(GridMap &map, UniformBspline &spline, double begin, double end,
                                                std::chrono::steady_clock::time_point deadline, const char **rejection_reason)
   {
     const Eigen::MatrixXd q = spline.getControlPoint();
@@ -648,7 +646,7 @@ namespace ego_planner
       Cubic curve;
       curve << (a + 4 * b + c) / 6.0, (2 * b + c) / 3.0,
                (b + 2 * c) / 3.0, (b + 4 * c + d) / 6.0;
-      if (!freeBezier(*grid_map_, curve, 12, deadline, reason))
+      if (!freeBezier(map, curve, 12, deadline, reason))
       {
         if (rejection_reason)
           *rejection_reason = reason;
@@ -666,7 +664,7 @@ namespace ego_planner
     const double count = std::ceil((end - begin) * speed / (0.5 * grid_map_->getResolution()));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
     if (!std::isfinite(count) || count > 8192 ||
-        !validateGlobalSpline(*route.global_spline_, begin, end, deadline))
+        !validateGlobalSpline(*grid_map_, *route.global_spline_, begin, end, deadline))
       return false;
     const int samples = std::max(1, static_cast<int>(count));
     for (int i = 0; i <= samples; ++i)
@@ -674,15 +672,13 @@ namespace ego_planner
     return true;
   }
 
-  bool EGOPlannerManager::optimizeGlobalSpline(GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
+  bool EGOPlannerManager::optimizeGlobalSpline(GridMap &map, GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
                                                const vector<Eigen::Vector3d> &derivatives)
   {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
-    // The ROS executor also runs the local safety timer. Cap work on this
-    // optional mission-reference stage and fall back to the checked route.
     const bool adaptive = global_spline_adaptive_enabled_;
-    const auto deadline = start + std::chrono::milliseconds(adaptive ? global_spline_budget_ms_ : 15);
+    const auto deadline = start + std::chrono::milliseconds(global_spline_budget_ms_);
     const auto logger = rclcpp::get_logger("ego_planner.global_spline");
     const auto reject = [&](const char *reason) {
       RCLCPP_WARN(logger, "Global spline rejected: %s (%.3f ms)",
@@ -833,7 +829,7 @@ namespace ego_planner
     }
 
     const char *reason = nullptr;
-    if (!validateGlobalSpline(spline, 0.0, spline.getTimeSum(), deadline, &reason))
+    if (!validateGlobalSpline(map, spline, 0.0, spline.getTimeSum(), deadline, &reason))
       return reject(reason);
     route.setGlobalSpline(spline);
     global_optimizer_->logCostBreakdown("global", spline,
@@ -841,11 +837,11 @@ namespace ego_planner
     return true;
   }
 
-  bool EGOPlannerManager::planGlobalTrajWaypoints(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
-                                                  const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc,
-                                                  const vector<Eigen::Vector3d> &raw_route)
+  bool EGOPlannerManager::fitGlobalRoute(GridMap &map, GlobalTrajData &route,
+                                        const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel,
+                                       const vector<Eigen::Vector3d> &waypoints,
+                                       const vector<Eigen::Vector3d> &raw_route)
   {
-
     if (waypoints.empty() || raw_route.size() < 2)
       return false;
 
@@ -939,11 +935,11 @@ namespace ego_planner
       return false;
 
     Eigen::Vector3i start_voxel;
-    grid_map_->posToIndex(start_pos, start_voxel);
-    const double resolution = grid_map_->getResolution();
-    const Eigen::Vector3d origin = grid_map_->getOrigin();
+    map.posToIndex(start_pos, start_voxel);
+    const double resolution = map.getResolution();
+    const Eigen::Vector3d origin = map.getOrigin();
     const auto segment_clear = [&](const Eigen::Vector3d &a, const Eigen::Vector3d &b) {
-      if (!std::isfinite(grid_map_->segmentCost(a, b, true, &start_voxel)))
+      if (!std::isfinite(map.segmentCost(a, b, true, &start_voxel)))
         return false;
 
       // A segment can cross a voxel corner between the cost samples. Check
@@ -965,8 +961,8 @@ namespace ego_planner
           continue;
         const Eigen::Vector3d point = a + (b - a) * (0.5 * (crossings[j - 1] + crossings[j]));
         Eigen::Vector3i voxel;
-        grid_map_->posToIndex(point, voxel);
-        if (voxel != start_voxel && !grid_map_->isKnownFreePosition(point))
+        map.posToIndex(point, voxel);
+        if (voxel != start_voxel && !map.isKnownFreePosition(point))
           return false;
       }
       return true;
@@ -1004,7 +1000,6 @@ namespace ego_planner
         simplified_times = std::move(checked_times);
       }
     }
-    GlobalTrajData route;
     route.resetReference(from, rclcpp::Clock().now());
     route.raw_route_ = raw_route;
     route.simplified_route_ = std::move(points);
@@ -1017,82 +1012,68 @@ namespace ego_planner
     }
     route.progress_position_ = start_pos;
     const auto &seed = simplified_clear ? route.simplified_route_ : route.raw_route_;
-    if (!optimizeGlobalSpline(route, seed, {start_vel, end_vel, start_acc, end_acc}))
-      RCLCPP_WARN(rclcpp::get_logger("ego_planner"),
-          "Global B-spline unavailable within its validation and compute budget; using %s A* route",
-          simplified_clear ? "the validated simplified" : "the raw");
-
-    route.local_reference_start_ = route.local_reference_end_ = 0.0;
-    global_data_ = std::move(route);
-
-    return true;
+    return optimizeGlobalSpline(map, route, seed,
+        {start_vel, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()});
   }
 
-  bool EGOPlannerManager::planGlobalTraj(const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel, const Eigen::Vector3d &start_acc,
-                                         const Eigen::Vector3d &end_pos, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc)
+  std::optional<GlobalTrajData> EGOPlannerManager::buildGlobalReference(
+      const GridMap::Ptr &map, SwarmTrajData swarm,
+      const Eigen::Vector3d &start, const Eigen::Vector3d &velocity,
+      const Eigen::Vector3d &goal, bool exact, bool use_astar)
   {
+    GlobalTrajData route;
+    auto &optimizer = *global_optimizer_;
+    optimizer.setEnvironment(map);
+    optimizer.a_star_ = std::make_shared<AStar>(map);
+    optimizer.setSwarmTrajs(&swarm);
 
-    // generate global reference trajectory
-
-    vector<Eigen::Vector3d> points;
-    points.push_back(start_pos);
-    points.push_back(end_pos);
-
-    // insert intermediate points if too far
-    vector<Eigen::Vector3d> inter_points;
-    const double dist_thresh = 4.0;
-
-    for (size_t i = 0; i < points.size() - 1; ++i)
-    /*挨个读取点并计算点距判断是否需要插点，随后计算插点并写入矩阵，最后根据插点数量生成全局轨迹
-      最终返回值为是否规划成功的布尔值 */
+    bool fitted = false;
+    if (use_astar && map->useFreeSpaceOnly())
     {
-      inter_points.push_back(points.at(i));
-      double dist = (points.at(i + 1) - points.at(i)).norm();
-
-      if (dist > dist_thresh)
+      vector<Eigen::Vector3d> path, raw;
+      const bool reached = map->searchFreePath(start, goal, path, exact,
+          std::chrono::steady_clock::time_point::max(), nullptr, &raw);
+      if (path.size() >= 2 && (reached || (!exact && (path.back() - start).norm() >= 0.5)))
       {
-        int id_num = floor(dist / dist_thresh) + 1;
-
-        for (int j = 1; j < id_num; ++j)
-        {
-          Eigen::Vector3d inter_pt =
-              points.at(i) * (1.0 - double(j) / id_num) + points.at(i + 1) * double(j) / id_num;
-          inter_points.push_back(inter_pt);
-        }
+        const vector<Eigen::Vector3d> waypoints(path.begin() + 1, path.end());
+        fitted = fitGlobalRoute(*map, route, start, velocity, waypoints, raw);
+      }
+      else
+      {
+        RCLCPP_WARN(rclcpp::get_logger("ego_planner.global_spline"),
+                    "No usable connected A* route for the requested goal");
       }
     }
-
-    inter_points.push_back(points.back());
-
-    // write position matrix
-    int pt_num = inter_points.size();
-    Eigen::MatrixXd pos(3, pt_num);
-    for (int i = 0; i < pt_num; ++i)
-      pos.col(i) = inter_points[i];
-
-    Eigen::Vector3d zero(0, 0, 0);
-    Eigen::VectorXd time(pt_num - 1);
-    for (int i = 0; i < pt_num - 1; ++i)
+    else
     {
-      time(i) = (pos.col(i + 1) - pos.col(i)).norm() / (pp_.max_vel_);
+      // With global A* disabled, the line is only an optimization seed.
+      const double distance = (goal - start).norm();
+      route.resetReference(distance / pp_.max_vel_, rclcpp::Clock().now());
+      route.progress_position_ = start;
+      fitted = optimizeGlobalSpline(*map, route, {start, goal},
+          {velocity, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()});
     }
 
-    time(0) *= 2.0;
-    time(time.rows() - 1) *= 2.0;
+    optimizer.clearGuideReference();
+    optimizer.setSwarmTrajs(nullptr);
+    optimizer.a_star_.reset();
+    optimizer.setEnvironment(nullptr);
+    if (!fitted)
+      return std::nullopt;
+    route.local_reference_start_ = route.local_reference_end_ = 0.0;
+    return route;
+  }
 
-    PolynomialTraj gl_traj;
-    if (pos.cols() >= 3)
-      gl_traj = PolynomialTraj::minSnapTraj(pos, start_vel, end_vel, start_acc, end_acc, time);
-    else if (pos.cols() == 2)
-      gl_traj = PolynomialTraj::one_segment_traj_gen(start_pos, start_vel, start_acc, end_pos, end_vel, end_acc, time(0));
-    else
+  bool EGOPlannerManager::validateGlobalReference(GlobalTrajData &route, const char **reason)
+  {
+    if (!route.hasSmoothReference())
       return false;
 
-    auto time_now = rclcpp::Clock().now();
-
-    global_data_.setGlobalTraj(gl_traj, time_now);
-
-    return true;
+    // The worker used a snapshot. Check the whole candidate against the live map
+    // before activating it, with a short deadline in the local executor.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
+    return validateGlobalSpline(*grid_map_, *route.global_spline_, 0.0,
+                                route.global_duration_, deadline, reason);
   }
 
   bool EGOPlannerManager::refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points, BsplineOptimizer *optimizer)
