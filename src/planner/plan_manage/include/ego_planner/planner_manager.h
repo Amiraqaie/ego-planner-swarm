@@ -66,6 +66,7 @@ namespace ego_planner
 
     int continous_failures_count_{0};
 
+    bool sampleTrackingReference(std::vector<Eigen::Vector3d> &points);
     bool validateGlobalPolynomial(PolynomialTraj &trajectory, const Eigen::Vector3d &start);
     bool sampleGridRoute(const Eigen::Vector3d &start, const Eigen::Vector3d &end,
                          vector<Eigen::Vector3d> &samples);

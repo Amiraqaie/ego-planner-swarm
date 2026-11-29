@@ -70,6 +70,12 @@ install(DIRECTORY include/${PROJECT_NAME}/
   DESTINATION include/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  add_executable(global_tracking_cost_test test/global_tracking_cost.cpp)
+  target_link_libraries(global_tracking_cost_test bspline_opt)
+  add_test(NAME global_tracking_cost COMMAND global_tracking_cost_test)
+endif()
+
 ament_export_libraries(bspline_opt)
 
 ament_package()

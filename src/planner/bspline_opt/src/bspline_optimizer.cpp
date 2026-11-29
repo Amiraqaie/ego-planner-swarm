@@ -18,6 +18,13 @@ namespace ego_planner
     node->declare_parameter("optimization/max_vel", -1.0);
     node->declare_parameter("optimization/max_acc", -1.0);
 
+    global_tracking_enabled_ = node->declare_parameter("optimization/global_tracking_enabled", true);
+    global_tracking_weight_ = node->declare_parameter("optimization/global_tracking_weight", 1.0);
+    global_tracking_tolerance_ = node->declare_parameter("optimization/global_tracking_tolerance", 0.4);
+    if (!std::isfinite(global_tracking_weight_) || global_tracking_weight_ < 0.0 ||
+        !std::isfinite(global_tracking_tolerance_) || global_tracking_tolerance_ < 0.0)
+      throw std::invalid_argument("Global tracking weight and tolerance must be finite and nonnegative");
+
     node->declare_parameter("optimization/order", 3);
     collision_check_fraction_ = node->declare_parameter("planning/collision_check_fraction", 1.0);
     if (!std::isfinite(collision_check_fraction_) || collision_check_fraction_ <= 0.0 ||
@@ -1079,6 +1086,66 @@ namespace ego_planner
     }
   }
 
+  void BsplineOptimizer::setGlobalTrackingReference(std::vector<Eigen::Vector3d> reference)
+  {
+    global_tracking_reference_.clear();
+    if (order_ == 3 && globalTrackingEnabled() && reference.size() >= 2 &&
+        std::all_of(reference.begin(), reference.end(), [](const auto &p) { return p.allFinite(); }))
+      global_tracking_reference_ = std::move(reference);
+  }
+
+  void BsplineOptimizer::calcGlobalTrackingCost(const Eigen::MatrixXd &q, double &cost,
+                                                Eigen::MatrixXd &gradient) const
+  {
+    cost = 0.0;
+    if (!hasGlobalTrackingReference() || q.cols() < 4 || !q.allFinite())
+      return;
+
+    const double sample_weight = 1.0 / (3.0 * (q.cols() - 3));
+    for (const double u : {1.0 / 6.0, 0.5, 5.0 / 6.0})
+    {
+      const double u2 = u * u, u3 = u2 * u, a = 1.0 - u;
+      const Eigen::Vector4d basis = Eigen::Vector4d(a * a * a, 3 * u3 - 6 * u2 + 4,
+                                                   -3 * u3 + 3 * u2 + 3 * u + 1, u3) / 6.0;
+      for (Eigen::Index i = 0; i + 3 < q.cols(); ++i)
+      {
+        const Eigen::Vector3d point = q.middleCols<4>(i) * basis;
+        double best = std::numeric_limits<double>::infinity();
+        Eigen::Vector3d delta = Eigen::Vector3d::Zero();
+        for (size_t j = 1; j < global_tracking_reference_.size(); ++j)
+        {
+          const auto &start = global_tracking_reference_[j - 1];
+          const Eigen::Vector3d edge = global_tracking_reference_[j] - start;
+          const double length_squared = edge.squaredNorm();
+          if (!std::isfinite(length_squared))
+            continue;
+          const double fraction = length_squared > 0.0
+              ? std::clamp((point - start).dot(edge) / length_squared, 0.0, 1.0) : 0.0;
+          const Eigen::Vector3d offset = point - (start + fraction * edge);
+          const double squared_distance = offset.squaredNorm();
+          if (squared_distance < best)
+          {
+            best = squared_distance;
+            delta = offset;
+          }
+        }
+
+        const double distance = std::sqrt(best);
+        if (!std::isfinite(distance) || distance <= global_tracking_tolerance_)
+          continue;
+        const double error = distance - global_tracking_tolerance_;
+        const double weighted_error = sample_weight * global_tracking_weight_ * error;
+        const double penalty = weighted_error * error;
+        const Eigen::Vector3d slope = (2.0 * weighted_error) * (delta / distance);
+        if (std::isfinite(penalty) && slope.allFinite())
+        {
+          cost += penalty;
+          gradient.middleCols<4>(i) += slope * basis.transpose();
+        }
+      }
+    }
+  }
+
   void BsplineOptimizer::calcFitnessCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient)
   {
 
@@ -1805,6 +1872,12 @@ namespace ego_planner
 
     Eigen::MatrixXd grad_3D = lambda1_ * g_smoothness + new_lambda2_ * g_distance + lambda3_ * g_feasibility + new_lambda2_ * g_swarm + lambda2_ * g_terminal + g_clearance;
     // Eigen::MatrixXd grad_3D = lambda1_ * g_smoothness + new_lambda2_ * g_distance + lambda3_ * g_feasibility + new_lambda2_ * g_mov_objs;
+    if (hasGlobalTrackingReference())
+    {
+      double f_tracking;
+      calcGlobalTrackingCost(cps_.points, f_tracking, grad_3D);
+      f_combine += f_tracking;
+    }
     memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
   }
 
@@ -1835,6 +1908,12 @@ namespace ego_planner
     // printf("origin %f %f %f %f\n", f_smoothness, f_fitness, f_feasibility, f_combine);
 
     Eigen::MatrixXd grad_3D = lambda1_ * g_smoothness + lambda4_ * g_fitness + lambda3_ * g_feasibility + g_clearance;
+    if (hasGlobalTrackingReference())
+    {
+      double f_tracking;
+      calcGlobalTrackingCost(cps_.points, f_tracking, grad_3D);
+      f_combine += f_tracking;
+    }
     memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
   }
 

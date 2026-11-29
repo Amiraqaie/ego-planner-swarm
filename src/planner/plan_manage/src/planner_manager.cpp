@@ -97,6 +97,7 @@ namespace ego_planner
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
                                         Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed)
   {
+    bspline_optimizer_->setGlobalTrackingReference({});
     static int count = 0;
     printf("\033[47;30m\n[drone %d replan %d]==============================================\033[0m\n", pp_.drone_id, count++);
 
@@ -273,116 +274,166 @@ namespace ego_planner
     Eigen::MatrixXd ctrl_pts, ctrl_pts_temp;
     UniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
 
-    vector<std::pair<int, int>> segments;
-    bspline_optimizer_->beginReplan(global_data_, ts);
-    segments = bspline_optimizer_->initControlPoints(ctrl_pts, true);
-    // 计算时间差并更新时间
-    auto now = rclcpp::Clock().now();
-    t_init = now - t_start;
-    t_start = now;
-
-    /*** STEP 2: OPTIMIZE ***/
-    bool flag_step_1_success = false;
-    vector<vector<Eigen::Vector3d>> vis_trajs;
-
-    if (pp_.use_distinctive_trajs)
+    const auto tracking_logger = rclcpp::get_logger("ego_planner.global_tracking");
+    const char *tracking_reason = "disabled by configuration";
+    vector<Eigen::Vector3d> tracking_reference;
+    if (bspline_optimizer_->globalTrackingEnabled())
     {
-      // cout << "enter" << endl;
-      std::vector<ControlPoints> trajs = bspline_optimizer_->distinctiveTrajs(segments);
-      cout << "\033[1;33m"
-           << "multi-trajs=" << trajs.size() << "\033[1;0m" << endl;
+      if (!global_data_.polynomial_clear_)
+        tracking_reason = global_data_.hasGridRoute()
+            ? (global_data_.usesSimplifiedReference() ? "simplified A* reference" : "raw A* reference")
+            : "no validated global polynomial";
+      else if (!global_data_.local_traj_.empty())
+        tracking_reason = "active reference contains a local splice";
+      else if (sampleTrackingReference(tracking_reference))
+        tracking_reason = "validated active global polynomial";
+      else
+        tracking_reason = "polynomial subsection unavailable or blocked in the current map";
+    }
+    bspline_optimizer_->setGlobalTrackingReference(std::move(tracking_reference));
+    RCLCPP_DEBUG(tracking_logger, "Global tracking %s (%s)",
+        bspline_optimizer_->hasGlobalTrackingReference() ? "active" : "inactive", tracking_reason);
 
-      double final_cost, min_cost = 999999.0;
-      for (int i = trajs.size() - 1; i >= 0; i--)
+    Eigen::MatrixXd original_control_points;
+    if (bspline_optimizer_->hasGlobalTrackingReference())
+      original_control_points = ctrl_pts;
+    const double original_ts = ts;
+    const auto retryWithoutTracking = [&]() {
+      if (!bspline_optimizer_->hasGlobalTrackingReference())
+        return false;
+      bspline_optimizer_->setGlobalTrackingReference({});
+      ctrl_pts = original_control_points;
+      ts = original_ts;
+      RCLCPP_WARN(tracking_logger, "Tracking attempt failed; retrying the same seed without tracking");
+      return true;
+    };
+
+    UniformBspline pos;
+    while (true)
+    {
+      bspline_optimizer_->beginReplan(global_data_, ts);
+      const auto segments = bspline_optimizer_->initControlPoints(ctrl_pts, true);
+      // 计算时间差并更新时间
+      auto now = rclcpp::Clock().now();
+      t_init = now - t_start;
+      t_start = now;
+
+      /*** STEP 2: OPTIMIZE ***/
+      bool flag_step_1_success = false;
+      vector<vector<Eigen::Vector3d>> vis_trajs;
+
+      if (pp_.use_distinctive_trajs)
       {
-        if (bspline_optimizer_->BsplineOptimizeTrajRebound(ctrl_pts_temp, final_cost, trajs[i], ts))
+        // cout << "enter" << endl;
+        std::vector<ControlPoints> trajs = bspline_optimizer_->distinctiveTrajs(segments);
+        cout << "\033[1;33m"
+             << "multi-trajs=" << trajs.size() << "\033[1;0m" << endl;
+
+        double final_cost, min_cost = 999999.0;
+        for (int i = trajs.size() - 1; i >= 0; i--)
         {
-
-          cout << "traj " << trajs.size() - i << " success." << endl;
-
-          flag_step_1_success = true;
-          if (final_cost < min_cost)
+          if (bspline_optimizer_->BsplineOptimizeTrajRebound(ctrl_pts_temp, final_cost, trajs[i], ts))
           {
-            min_cost = final_cost;
-            ctrl_pts = ctrl_pts_temp;
-          }
 
-          // visualization
-          point_set.clear();
-          for (int j = 0; j < ctrl_pts_temp.cols(); j++)
-          {
-            point_set.push_back(ctrl_pts_temp.col(j));
+            cout << "traj " << trajs.size() - i << " success." << endl;
+
+            flag_step_1_success = true;
+            if (final_cost < min_cost)
+            {
+              min_cost = final_cost;
+              ctrl_pts = ctrl_pts_temp;
+            }
+
+            // visualization
+            vis_trajs.emplace_back();
+            for (int j = 0; j < ctrl_pts_temp.cols(); j++)
+              vis_trajs.back().push_back(ctrl_pts_temp.col(j));
           }
-          vis_trajs.push_back(point_set);
+          else
+          {
+            cout << "traj " << trajs.size() - i << " failed." << endl;
+          }
         }
-        else
-        {
-          cout << "traj " << trajs.size() - i << " failed." << endl;
-        }
+
+        t_opt = rclcpp::Clock().now() - t_start;
+
+        visualization_->displayMultiInitPathList(vis_trajs, 0.2);
+      }
+      else
+      {
+        flag_step_1_success = bspline_optimizer_->BsplineOptimizeTrajRebound(ctrl_pts, ts);
+        t_opt = rclcpp::Clock().now() - t_start;
+        // static int vis_id = 0;
+        visualization_->displayInitPathList(point_set, 0.2, 0);
       }
 
-      t_opt = rclcpp::Clock().now() - t_start;
-
-      visualization_->displayMultiInitPathList(vis_trajs, 0.2);
-    }
-    else
-    {
-      flag_step_1_success = bspline_optimizer_->BsplineOptimizeTrajRebound(ctrl_pts, ts);
-      t_opt = rclcpp::Clock().now() - t_start;
-      // static int vis_id = 0;
-      visualization_->displayInitPathList(point_set, 0.2, 0);
-    }
-
-    cout << "plan_success=" << flag_step_1_success << endl;
-    if (!flag_step_1_success)
-    {
-      if (route_seed)
-        return reboundReplan(start_pt, start_vel, start_acc, local_target_pt, local_target_vel,
-                             true, flag_randomPolyTraj, false);
-      continous_failures_count_++;
-      return false;
-    }
-
-    t_start = rclcpp::Clock().now();
-
-    UniformBspline pos = UniformBspline(ctrl_pts, 3, ts);
-    pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
-
-    /*** STEP 3: REFINE(RE-ALLOCATE TIME) IF NECESSARY ***/
-    // Note: Only adjust time in single drone mode. But we still allow drone_0 to adjust its time profile.
-    if (pp_.drone_id <= 0)
-    {
-
-      double ratio;
-      bool flag_step_2_success = true;
-      if (!pos.checkFeasibility(ratio, false))
+      cout << "plan_success=" << flag_step_1_success << endl;
+      if (!flag_step_1_success)
       {
-        cout << "Need to reallocate time." << endl;
-
-        Eigen::MatrixXd optimal_control_points;
-        flag_step_2_success = refineTrajAlgo(pos, start_end_derivatives, ratio, ts, optimal_control_points);
-        if (flag_step_2_success)
-          pos = UniformBspline(optimal_control_points, 3, ts);
-      }
-
-      if (!flag_step_2_success)
-      {
+        if (retryWithoutTracking())
+          continue;
         if (route_seed)
           return reboundReplan(start_pt, start_vel, start_acc, local_target_pt, local_target_vel,
                                true, flag_randomPolyTraj, false);
-        printf("\033[34mThis refined trajectory hits obstacles. It doesn't matter if appeares occasionally. But if continously appearing, Increase parameter \"lambda_fitness\".\n\033[0m");
         continous_failures_count_++;
         return false;
       }
-    }
-    else
-    {
-      static bool print_once = true;
-      if (print_once)
+
+      t_start = rclcpp::Clock().now();
+
+      pos = UniformBspline(ctrl_pts, 3, ts);
+      pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+
+      /*** STEP 3: REFINE(RE-ALLOCATE TIME) IF NECESSARY ***/
+      // Note: Only adjust time in single drone mode. But we still allow drone_0 to adjust its time profile.
+      if (pp_.drone_id <= 0)
       {
-        print_once = false;
-        RCLCPP_ERROR(rclcpp::get_logger("ego_planner"), "IN SWARM MODE, REFINE DISABLED!");
+
+        double ratio;
+        bool flag_step_2_success = true;
+        if (!pos.checkFeasibility(ratio, false))
+        {
+          cout << "Need to reallocate time." << endl;
+
+          Eigen::MatrixXd optimal_control_points;
+          flag_step_2_success = refineTrajAlgo(pos, start_end_derivatives, ratio, ts, optimal_control_points);
+          if (flag_step_2_success)
+            pos = UniformBspline(optimal_control_points, 3, ts);
+        }
+
+        if (!flag_step_2_success)
+        {
+          if (retryWithoutTracking())
+            continue;
+          if (route_seed)
+            return reboundReplan(start_pt, start_vel, start_acc, local_target_pt, local_target_vel,
+                                 true, flag_randomPolyTraj, false);
+          printf("\033[34mThis refined trajectory hits obstacles. It doesn't matter if appeares occasionally. But if continously appearing, Increase parameter \"lambda_fitness\".\n\033[0m");
+          continous_failures_count_++;
+          return false;
+        }
       }
+      else
+      {
+        static bool print_once = true;
+        if (print_once)
+        {
+          print_once = false;
+          RCLCPP_ERROR(rclcpp::get_logger("ego_planner"), "IN SWARM MODE, REFINE DISABLED!");
+        }
+      }
+
+      break;
+    }
+
+    if (bspline_optimizer_->hasGlobalTrackingReference())
+    {
+      const Eigen::MatrixXd points = pos.getControlPoint();
+      Eigen::MatrixXd gradient = Eigen::MatrixXd::Zero(3, points.cols());
+      double cost;
+      bspline_optimizer_->calcGlobalTrackingCost(points, cost, gradient);
+      RCLCPP_DEBUG(tracking_logger, "Final global tracking cost %.6f", cost);
+      bspline_optimizer_->setGlobalTrackingReference({});
     }
 
     // t_refine = ros::Time::now() - t_start;
@@ -450,6 +501,55 @@ namespace ego_planner
     }
 
     return false;
+  }
+
+  bool EGOPlannerManager::sampleTrackingReference(vector<Eigen::Vector3d> &points)
+  {
+    auto &reference = global_data_;
+    const double begin = reference.local_reference_start_;
+    const double end = reference.local_reference_end_;
+    const auto times = reference.global_traj_.getTimes();
+    const double resolution = grid_map_->getResolution();
+    if (!std::isfinite(begin) || !std::isfinite(end) || begin < 0.0 || end <= begin ||
+        end > reference.global_duration_ || !std::isfinite(resolution) || resolution <= 0.0)
+      return false;
+
+    const auto cx = reference.global_traj_.getCoef(0);
+    const auto cy = reference.global_traj_.getCoef(1);
+    const auto cz = reference.global_traj_.getCoef(2);
+    vector<Eigen::Vector3d> checked{reference.referencePosition(begin)};
+    double elapsed = 0.0;
+    for (size_t i = 0; i < times.size() && elapsed < end; ++i)
+    {
+      const double from = std::max(begin, elapsed);
+      const double to = std::min(end, elapsed + times[i]);
+      if (from < to)
+      {
+        double speed_bound = 0.0;
+        for (size_t j = 0; j + 1 < cx[i].size(); ++j)
+        {
+          const int power = cx[i].size() - j - 1;
+          const Eigen::Vector3d coefficient(cx[i][j], cy[i][j], cz[i][j]);
+          speed_bound += power * coefficient.norm() * std::pow(to - elapsed, power - 1);
+        }
+        const double count = std::ceil((to - from) * std::max(20.0, 2.0 * speed_bound / resolution));
+        if (!std::isfinite(count) || count + checked.size() > 200000)
+          return false;
+        const int samples = std::max(1, static_cast<int>(count));
+        for (int j = 1; j <= samples; ++j)
+        {
+          const Eigen::Vector3d point = reference.referencePosition(j == samples ? to : from + (to - from) * j / samples);
+          if (!std::isfinite(grid_map_->segmentCost(checked.back(), point, true)))
+            return false;
+          checked.push_back(point);
+        }
+      }
+      elapsed += times[i];
+    }
+    if (checked.size() < 2 || elapsed + 1e-9 < end)
+      return false;
+    points = std::move(checked);
+    return true;
   }
 
   bool EGOPlannerManager::validateGlobalPolynomial(PolynomialTraj &trajectory, const Eigen::Vector3d &start)

@@ -122,6 +122,10 @@ namespace ego_planner
       vector<vector<Eigen::Vector3d>> reused_guides, local_guides;
     };
 
+    bool globalTrackingEnabled() const { return global_tracking_enabled_ && global_tracking_weight_ > 0.0; }
+    bool hasGlobalTrackingReference() const { return global_tracking_reference_.size() >= 2; }
+    void setGlobalTrackingReference(std::vector<Eigen::Vector3d> reference);
+    void calcGlobalTrackingCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient) const;
     void beginReplan(const GlobalTrajData &reference, double interval);
     const ReplanDiagnostics &replanDiagnostics() const { return diagnostics_; }
     bool trajectoryInCollision(UniformBspline &trajectory);
@@ -203,6 +207,10 @@ namespace ego_planner
     void calcDistanceCostRebound(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient, int iter_num, double smoothness_cost);
     void calcMovingObjCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void calcSwarmCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
+    bool global_tracking_enabled_ = false;
+    double global_tracking_weight_ = 0.0;
+    double global_tracking_tolerance_ = 0.0;
+    std::vector<Eigen::Vector3d> global_tracking_reference_;
     void calcSoftClearanceCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void calcFitnessCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     bool check_collision_and_rebound(void);
