@@ -1,5 +1,6 @@
 // #include <fstream>
 #include <ego_planner/planner_manager.h>
+#include <array>
 #include <thread>
 #include "visualization_msgs/msg/marker.hpp" // zx-todo
 
@@ -29,6 +30,19 @@ namespace ego_planner
     node->get_parameter("manager/planning_horizon", pp_.planning_horizen_);
     node->get_parameter("manager/use_distinctive_trajs", pp_.use_distinctive_trajs);
     node->get_parameter("manager/drone_id", pp_.drone_id);
+
+    global_spline_adaptive_enabled_ = node->declare_parameter("manager/global_spline_adaptive_enabled", true);
+    global_spline_sample_spacing_ = node->declare_parameter("manager/global_spline_sample_spacing", 0.25);
+    global_spline_max_samples_ = node->declare_parameter("manager/global_spline_max_samples", 128);
+    global_spline_turn_weight_ = node->declare_parameter("manager/global_spline_turn_weight", 1.0);
+    global_spline_retime_retries_ = node->declare_parameter("manager/global_spline_retime_retries", 2);
+    global_spline_budget_ms_ = node->declare_parameter("manager/global_spline_budget_ms", 15);
+    if (!std::isfinite(global_spline_sample_spacing_) || global_spline_sample_spacing_ <= 0.0 ||
+        global_spline_max_samples_ < 7 || global_spline_max_samples_ > 256 ||
+        !std::isfinite(global_spline_turn_weight_) || global_spline_turn_weight_ < 0.0 || global_spline_turn_weight_ > 10.0 ||
+        global_spline_retime_retries_ < 0 || global_spline_retime_retries_ > 5 ||
+        global_spline_budget_ms_ < 1 || global_spline_budget_ms_ > 50)
+      throw std::invalid_argument("Invalid global spline sampling, retiming or budget parameters");
 
     local_data_.traj_id_ = 0;
     grid_map_.reset(new GridMap);
@@ -544,20 +558,27 @@ namespace ego_planner
   // The convex hull of a cubic Bezier segment contains every curve point.
   // Subdivision tightens the hull at voxel boundaries and remains conservative.
   bool freeBezier(GridMap &map, const Cubic &curve, int depth,
-                  std::chrono::steady_clock::time_point deadline)
+                  std::chrono::steady_clock::time_point deadline, const char *&reason)
   {
     if (std::chrono::steady_clock::now() >= deadline)
+    {
+      reason = "validation timeout";
       return false;
+    }
     const Eigen::Vector3d minimum = curve.rowwise().minCoeff();
     const Eigen::Vector3d maximum = curve.rowwise().maxCoeff();
     if (!minimum.allFinite() || !maximum.allFinite() ||
         !map.isInMap(minimum) || !map.isInMap(maximum))
+    {
+      reason = "curve bounds outside the map or non-finite";
       return false;
+    }
 
     Eigen::Vector3i lo, hi;
     map.posToIndex(minimum, lo);
     map.posToIndex(maximum, hi);
     bool free = true;
+    const char *blocked = nullptr;
     for (int x = lo.x(); x <= hi.x() && free; ++x)
       for (int y = lo.y(); y <= hi.y() && free; ++y)
         for (int z = lo.z(); z <= hi.z(); ++z)
@@ -565,15 +586,25 @@ namespace ego_planner
           Eigen::Vector3d center;
           map.indexToPos(Eigen::Vector3i(x, y, z), center);
           if (std::chrono::steady_clock::now() >= deadline)
+          {
+            reason = "validation timeout";
             return false;
+          }
           if (!map.isKnownFreePosition(center))
           {
+            blocked = map.getOccupancy(center) > 0 ? "curve intersects an occupied voxel" :
+                map.isUnseen(center) ? "curve touches unknown space" : "curve intersects inflated clearance";
             free = false;
             break;
           }
         }
-    if (free || depth == 0 || lo == hi)
-      return free;
+    if (free)
+      return true;
+    if (depth == 0 || lo == hi)
+    {
+      reason = blocked;
+      return false;
+    }
 
     const Eigen::Vector3d a = (curve.col(0) + curve.col(1)) / 2.0;
     const Eigen::Vector3d b = (curve.col(1) + curve.col(2)) / 2.0;
@@ -582,16 +613,19 @@ namespace ego_planner
     Cubic left, right;
     left << curve.col(0), a, d, mid;
     right << mid, e, c, curve.col(3);
-    return freeBezier(map, left, depth - 1, deadline) &&
-           freeBezier(map, right, depth - 1, deadline);
+    return freeBezier(map, left, depth - 1, deadline, reason) &&
+           freeBezier(map, right, depth - 1, deadline, reason);
   }
   }
 
   bool EGOPlannerManager::validateGlobalSpline(UniformBspline &spline, double begin, double end,
-                                               std::chrono::steady_clock::time_point deadline)
+                                               std::chrono::steady_clock::time_point deadline, const char **rejection_reason)
   {
     const Eigen::MatrixXd q = spline.getControlPoint();
     const double dt = spline.getInterval();
+    const char *reason = "invalid spline or validation interval";
+    if (rejection_reason)
+      *rejection_reason = reason;
     if (!q.allFinite() || !std::isfinite(dt) || dt <= 0.0 || !std::isfinite(begin) ||
         !std::isfinite(end) || begin < 0.0 || end <= begin || end > spline.getTimeSum() + 1e-8)
       return false;
@@ -603,8 +637,12 @@ namespace ego_planner
       Cubic curve;
       curve << (a + 4 * b + c) / 6.0, (2 * b + c) / 3.0,
                (b + 2 * c) / 3.0, (b + 4 * c + d) / 6.0;
-      if (!freeBezier(*grid_map_, curve, 12, deadline))
+      if (!freeBezier(*grid_map_, curve, 12, deadline, reason))
+      {
+        if (rejection_reason)
+          *rejection_reason = reason;
         return false;
+      }
     }
     return q.cols() >= 4;
   }
@@ -632,31 +670,101 @@ namespace ego_planner
     const auto start = Clock::now();
     // The ROS executor also runs the local safety timer. Cap work on this
     // optional mission-reference stage and fall back to the checked route.
-    const auto deadline = start + std::chrono::milliseconds(15);
+    const bool adaptive = global_spline_adaptive_enabled_;
+    const auto deadline = start + std::chrono::milliseconds(adaptive ? global_spline_budget_ms_ : 15);
+    const auto logger = rclcpp::get_logger("ego_planner.global_spline");
+    const auto reject = [&](const char *reason) {
+      RCLCPP_WARN(logger, "Global spline rejected: %s (%.3f ms)",
+                  reason, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+      return false;
+    };
     vector<double> arc{0.0};
     for (size_t i = 1; i < points.size(); ++i)
     {
       if (Clock::now() >= deadline)
-        return false;
+        return reject("budget expired while measuring route");
       arc.push_back(arc.back() + (points[i] - points[i - 1]).norm());
     }
-    const double count = std::ceil(arc.back() / pp_.ctrl_pt_dist) + 1.0;
-    if (!std::isfinite(count) || count > 64 || arc.back() <= 0.0 ||
-        pp_.ctrl_pt_dist <= 0.0 || pp_.max_vel_ <= 0.0)
-      return false;
+    const double spacing = adaptive ? global_spline_sample_spacing_ : pp_.ctrl_pt_dist;
+    const double count = std::ceil(arc.back() / spacing) + 1.0;
+    if (!std::isfinite(count) || arc.back() <= 0.0 || spacing <= 0.0 || pp_.max_vel_ <= 0.0)
+      return reject("invalid route length or sampling parameters");
+    if (!adaptive && count > 64)
+    {
+      RCLCPP_WARN(logger, "Legacy sample cap exceeded: %.3f m requires %.0f samples, limit=64", arc.back(), count);
+      return reject("legacy sample cap");
+    }
 
-    const int samples = std::max(7, static_cast<int>(count));
+    const int cap = adaptive ? global_spline_max_samples_ : 64;
+    const int samples = static_cast<int>(std::clamp(count, 7.0, static_cast<double>(cap)));
+    vector<double> sample_arc = arc;
+    vector<double> density_arc = arc;
+    const bool weighted = adaptive && global_spline_turn_weight_ > 0.0;
+    if (weighted)
+    {
+      // Add density only within two nominal spacings of each bend. Preserve
+      // the total sample budget and spread the remaining samples along straights.
+      const double bend_range = 2.0 * spacing;
+      vector<double> turns(points.size(), 0.0);
+      for (size_t i = 1; i + 1 < points.size(); ++i)
+      {
+        const double incoming = arc[i] - arc[i - 1], outgoing = arc[i + 1] - arc[i];
+        if (incoming > 1e-8 && outgoing > 1e-8)
+        {
+          const double cosine = (points[i] - points[i - 1]).dot(points[i + 1] - points[i]) /
+              (incoming * outgoing);
+          turns[i] = global_spline_turn_weight_ * std::sqrt(0.5 * (1.0 - std::clamp(cosine, -1.0, 1.0)));
+        }
+      }
+      sample_arc.assign(1, 0.0);
+      density_arc.assign(1, 0.0);
+      for (size_t i = 1; i < points.size(); ++i)
+      {
+        if (Clock::now() >= deadline)
+          return reject("budget expired while distributing seed samples");
+        const double length = arc[i] - arc[i - 1];
+        if (length <= 0.0)
+          continue;
+        const double near_start = std::min(bend_range, length);
+        const double near_end = length - near_start;
+        std::array<double, 3> cuts{near_start, near_end, length};
+        std::sort(cuts.begin(), cuts.end());
+        double previous = 0.0;
+        for (double end : cuts)
+        {
+          if (end <= previous)
+            continue;
+          const double middle = (previous + end) / 2.0;
+          const double density = 1.0 + (middle < bend_range ? turns[i - 1] : 0.0) +
+              (length - middle < bend_range ? turns[i] : 0.0);
+          sample_arc.push_back(arc[i - 1] + end);
+          density_arc.push_back(density_arc.back() + (end - previous) * density);
+          previous = end;
+        }
+      }
+    }
+
     vector<Eigen::Vector3d> sampled{points.front()};
-    size_t edge = 1;
+    size_t density_edge = 1, edge = 1;
     for (int i = 1; i < samples - 1; ++i)
     {
-      const double distance = arc.back() * i / (samples - 1);
+      const double measure = density_arc.back() * i / (samples - 1);
+      while (density_edge + 1 < density_arc.size() && density_arc[density_edge] < measure)
+        ++density_edge;
+      const double fraction = (measure - density_arc[density_edge - 1]) /
+          (density_arc[density_edge] - density_arc[density_edge - 1]);
+      const double distance = weighted ? sample_arc[density_edge - 1] +
+          fraction * (sample_arc[density_edge] - sample_arc[density_edge - 1]) : measure;
       while (edge + 1 < arc.size() && arc[edge] < distance)
         ++edge;
       const double u = (distance - arc[edge - 1]) / (arc[edge] - arc[edge - 1]);
       sampled.push_back(points[edge - 1] + u * (points[edge] - points[edge - 1]));
     }
     sampled.push_back(points.back());
+    RCLCPP_INFO(logger, "Global spline seed: route=%.3fm samples=%d requested=%.0f cap=%d adaptive=%d",
+                arc.back(), samples, count, cap, adaptive);
+    if (Clock::now() >= deadline)
+      return reject("budget expired before parameterization");
     double dt = 1.5 * arc.back() / ((samples - 1) * pp_.max_vel_);
     Eigen::MatrixXd q;
     UniformBspline::parameterizeToBspline(dt, sampled, derivatives, q);
@@ -672,7 +780,7 @@ namespace ego_planner
     const bool optimized = Clock::now() < deadline && global_optimizer_->BsplineOptimizeTrajRebound(q, dt);
     global_optimizer_->clearGuideReference();
     if (!optimized)
-      return false;
+      return reject(Clock::now() >= deadline ? "budget expired during rebound" : "rebound failed");
     const double rebound_collision = global_optimizer_->reboundCollisionCost();
 
     UniformBspline spline(q, 3, dt);
@@ -681,17 +789,41 @@ namespace ego_planner
     if (!spline.checkFeasibility(ratio, false))
     {
       auto boundary = derivatives;
-      if (Clock::now() >= deadline ||
-          !refineTrajAlgo(spline, boundary, ratio, dt, q, global_optimizer_.get()))
-        return false;
+      if (Clock::now() >= deadline)
+        return reject("budget expired before feasibility refinement");
+      if (!refineTrajAlgo(spline, boundary, ratio, dt, q, global_optimizer_.get()))
+        return reject(Clock::now() >= deadline ? "budget expired during feasibility refinement" :
+                                                "feasibility refinement collided or failed");
       spline = UniformBspline(q, 3, dt);
       spline.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
-      if (!spline.checkFeasibility(ratio, false))
-        return false;
+      const int retries = adaptive ? global_spline_retime_retries_ : 0;
+      int retry = 0;
+      while (!spline.checkFeasibility(ratio, false))
+      {
+        const double velocity = spline.getDerivative().getControlPoint().cwiseAbs().maxCoeff();
+        const double acceleration = spline.getDerivative().getDerivative().getControlPoint().cwiseAbs().maxCoeff();
+        RCLCPP_INFO(logger, "Global feasibility retry %d/%d: peak_v=%.4f limit_v=%.4f peak_a=%.4f limit_a=%.4f",
+                    retry, retries, velocity, pp_.max_vel_, acceleration, pp_.max_acc_);
+        if (retry == retries)
+          return reject("velocity or acceleration limit still exceeded after refinement");
+        if (Clock::now() >= deadline)
+          return reject("budget expired before global retiming retry");
+        const double scale = 1.02 * std::max({1.0, velocity / pp_.max_vel_,
+                                             std::sqrt(acceleration / pp_.max_acc_)});
+        if (!std::isfinite(scale))
+          return reject("invalid velocity or acceleration during global retiming");
+        dt *= scale;
+        fixBoundary(q, dt, points.front(), derivatives[0], derivatives[2], false);
+        fixBoundary(q, dt, points.back(), derivatives[1], derivatives[3], true);
+        spline = UniformBspline(q, 3, dt);
+        spline.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+        ++retry;
+      }
     }
 
-    if (!validateGlobalSpline(spline, 0.0, spline.getTimeSum(), deadline))
-      return false;
+    const char *reason = nullptr;
+    if (!validateGlobalSpline(spline, 0.0, spline.getTimeSum(), deadline, &reason))
+      return reject(reason);
     route.setGlobalSpline(spline);
     global_optimizer_->logCostBreakdown("global", spline,
         std::chrono::duration<double, std::milli>(Clock::now() - start).count(), rebound_collision);

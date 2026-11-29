@@ -37,6 +37,8 @@ namespace ego_planner
                                  const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc,
                                  const std::vector<Eigen::Vector3d> &raw_route);
 
+    bool adaptiveGlobalSplineEnabled() const { return global_spline_adaptive_enabled_; }
+
     void initPlanModules(rclcpp::Node::SharedPtr &node, PlanningVisualization::Ptr vis = NULL);
 
     void deliverTrajToOptimizer(void) { bspline_optimizer_->setSwarmTrajs(&swarm_trajs_buf_); global_optimizer_->setSwarmTrajs(&swarm_trajs_buf_); };
@@ -64,11 +66,18 @@ namespace ego_planner
 
     BsplineOptimizer::Ptr bspline_optimizer_, global_optimizer_;
 
+    bool global_spline_adaptive_enabled_ = true;
+    double global_spline_sample_spacing_ = 0.25;
+    int global_spline_max_samples_ = 128;
+    double global_spline_turn_weight_ = 1.0;
+    int global_spline_retime_retries_ = 2;
+    int global_spline_budget_ms_ = 15;
+
     int continous_failures_count_{0};
 
     bool sampleTrackingReference(std::vector<Eigen::Vector3d> &points);
     bool validateGlobalSpline(UniformBspline &spline, double begin, double end,
-                              std::chrono::steady_clock::time_point deadline);
+                              std::chrono::steady_clock::time_point deadline, const char **reason = nullptr);
     bool optimizeGlobalSpline(GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
                               const vector<Eigen::Vector3d> &derivatives);
     bool sampleGridRoute(const Eigen::Vector3d &start, const Eigen::Vector3d &end,

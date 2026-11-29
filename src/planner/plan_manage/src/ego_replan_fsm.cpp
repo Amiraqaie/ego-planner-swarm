@@ -1423,6 +1423,11 @@ namespace ego_planner
     else
     {
       local_target_vel_ = route.referenceVelocity(std::min(t, route.global_duration_));
+      if (route.hasSmoothReference() && planner_manager_->adaptiveGlobalSplineEnabled())
+      {
+        const double limit = planner_manager_->pp_.max_vel_;
+        local_target_vel_ = local_target_vel_.cwiseMax(-limit).cwiseMin(limit);
+      }
     }
 
     route.local_reference_start_ = dist_min_t;
