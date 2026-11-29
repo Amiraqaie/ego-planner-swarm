@@ -20,13 +20,17 @@ namespace ego_planner
 class Px4Offboard
 {
 public:
-  ~Px4Offboard()
+  ~Px4Offboard() { stop(); }
+
+  void stop()
   {
+    // spin_once has a bounded wait, even if the ROS context is already down.
     running_ = false;
-    if (status_executor_)
-      status_executor_->cancel();
     if (status_thread_.joinable())
       status_thread_.join();
+    status_executor_.reset();
+    status_sub_.reset();
+    status_group_.reset();
   }
 
   void init(rclcpp::Node &node, std::function<void()> on_exit)

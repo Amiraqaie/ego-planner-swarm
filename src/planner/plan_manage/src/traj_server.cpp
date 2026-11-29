@@ -395,6 +395,7 @@ int main(int argc, char **argv)
   RCLCPP_WARN(node->get_logger(), "[Traj server]: ready.");
 
   rclcpp::spin(node);
+  px4_offboard_.stop();
   rclcpp::shutdown();
 
   return 0;
