@@ -592,6 +592,9 @@ namespace ego_planner
 
   void EGOReplanFSM::cancelOffboardGoal()
   {
+    if (have_target_)
+      RCLCPP_WARN(node_->get_logger(), "Canceling active goal (%.3f, %.3f, %.3f) after Offboard loss",
+                  end_pt_.x(), end_pt_.y(), end_pt_.z());
     have_target_ = false;
     have_new_target_ = false;
     have_trigger_ = false;
