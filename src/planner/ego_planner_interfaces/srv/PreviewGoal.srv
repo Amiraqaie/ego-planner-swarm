@@ -2,9 +2,14 @@
 geometry_msgs/PoseStamped goal
 float32 tolerance
 ---
-# Empty if neither the requested goal nor a frontier can be reached.
+# Empty if neither the requested goal nor an alternative can be reached.
 nav_msgs/Path plan
-# Why the requested goal failed, even when the plan leads to a frontier.
+# Why the requested goal failed, even when an alternative is offered.
 string rejection_reason
 # Why searching for a frontier did not produce an alternative.
 string frontier_status
+
+uint8 SUGGESTION_NONE=0
+uint8 SUGGESTION_FRONTIER=1
+uint8 SUGGESTION_VOXEL_CENTER=2
+uint8 suggestion_type

@@ -134,7 +134,7 @@ namespace ego_planner
     bool planGlobalRoute(const Eigen::Vector3d &goal, bool exact);
     nav_msgs::msg::Path previewGoal(const geometry_msgs::msg::PoseStamped &goal,
                                     double tolerance, std::string &rejection_reason,
-                                    std::string &frontier_status);
+                                    std::string &frontier_status, uint8_t *suggestion_type = nullptr);
     bool globalPathBlocked();
 
     /* ROS functions */

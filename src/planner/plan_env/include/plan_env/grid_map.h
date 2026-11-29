@@ -232,6 +232,7 @@ public:
                         std::chrono::steady_clock::time_point::max(),
                       bool *search_limit_hit = nullptr,
                       std::vector<Eigen::Vector3d> *raw_path = nullptr);
+  bool blockedGlobalGoalBoundary(const Eigen::Vector3d &goal, std::vector<Eigen::Vector3d> *centers = nullptr);
   bool usesGlobalOctree() const { return global_octree_enabled_; }
   bool searchLocalPath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
                        std::vector<Eigen::Vector3d> &path,

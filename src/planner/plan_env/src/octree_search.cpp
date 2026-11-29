@@ -157,7 +157,42 @@ public:
     const auto start_confidence = confidence(start_key_);
     if (inflated(dense_start_) || (start_confidence != Free && !escape_))
       return false;
-    return !exact || (confidence(goal_key_) == Free && map_.isKnownFreePosition(goal_));
+    return !exact || (confidence(goal_key_) == Free && map_.isKnownFreePosition(goal_) &&
+        std::isfinite(segment(goal_, goal_)));
+  }
+
+  bool blockedGoalBoundary(std::vector<Point> *centers)
+  {
+    std::vector<Point> incident_centers;
+    const auto collect = [&](double resolution, const Point &origin) {
+      size_t count = 0;
+      traverse(goal_, goal_, resolution, origin, [&](const Key &cell) {
+        ++count;
+        incident_centers.push_back(origin + resolution * (cell.cast<double>().array() + 0.5).matrix());
+        return true;
+      });
+      return count > 1;
+    };
+    const bool octomap_boundary = collect(resolution_, origin_);
+    const bool grid_boundary = collect(map_.getResolution(), map_.getOrigin());
+    if ((!octomap_boundary && !grid_boundary) || std::isfinite(segment(goal_, goal_)))
+      return false;
+    if (!centers)
+      return true;
+
+    std::sort(incident_centers.begin(), incident_centers.end(), [&](const Point &a, const Point &b) {
+      const double da = (a - goal_).squaredNorm(), db = (b - goal_).squaredNorm();
+      if (da != db)
+        return da < db;
+      return std::make_tuple(a.x(), a.y(), a.z()) < std::make_tuple(b.x(), b.y(), b.z());
+    });
+    for (const auto &point : incident_centers)
+      if ((point - goal_).squaredNorm() > 1e-12 && std::isfinite(segment(point, point)) &&
+          std::none_of(centers->begin(), centers->end(), [&](const Point &other) {
+            return (point - other).squaredNorm() <= 1e-12;
+          }))
+        centers->push_back(point);
+    return true;
   }
 
   bool run(std::vector<Point> &raw, bool exact, bool &limited)
@@ -599,6 +634,15 @@ private:
   std::unordered_set<Cell, CellHash> subdivided_;
   std::vector<Cell> expanded_markers_;
 };
+
+bool GridMap::blockedGlobalGoalBoundary(const Point &goal, std::vector<Point> *centers)
+{
+  const auto tree = std::atomic_load(&octree_snapshot_);
+  if (!tree || !goal.allFinite() || !isInMap(goal))
+    return false;
+  OctreeSearch search(*this, tree, goal, goal, Clock::time_point::max(), false);
+  return search.blockedGoalBoundary(centers);
+}
 
 bool GridMap::searchOctreePath(const Point &start, const Point &goal, std::vector<Point> &path,
                               bool exact, Clock::time_point deadline, bool *search_limit_hit,

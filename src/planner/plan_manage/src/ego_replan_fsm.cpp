@@ -148,7 +148,7 @@ namespace ego_planner
                  std::shared_ptr<ego_planner_interfaces::srv::PreviewGoal::Response> response)
           {
             response->plan = previewGoal(request->goal, request->tolerance,
-                                         response->rejection_reason, response->frontier_status);
+                                         response->rejection_reason, response->frontier_status, &response->suggestion_type);
           });
       waypoint_sub_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
           goal_topic,        // was "/move_base_simple/goal"
@@ -1091,7 +1091,7 @@ namespace ego_planner
 
   nav_msgs::msg::Path EGOReplanFSM::previewGoal(const geometry_msgs::msg::PoseStamped &goal,
                                               double tolerance, std::string &rejection_reason,
-                                              std::string &frontier_status)
+                                              std::string &frontier_status, uint8_t *suggestion_type)
   {
     using namespace std::chrono_literals;
     auto map = planner_manager_->grid_map_;
@@ -1124,8 +1124,15 @@ namespace ego_planner
     const auto deadline = now + std::chrono::milliseconds(std::max<int64_t>(1, timeout));
     std::vector<Eigen::Vector3d> path;
     bool search_limit_hit = false;
+    using Response = ego_planner_interfaces::srv::PreviewGoal::Response;
+    const bool allow_offer = suggestion_type && tolerance > 0.0;
+    std::vector<Eigen::Vector3d> nearby_centers;
+    const bool blocked_boundary = global_astar && map->usesGlobalOctree() &&
+        map->blockedGlobalGoalBoundary(requested, allow_offer ? &nearby_centers : nullptr);
     if (!map->isInMap(requested))
       rejection_reason = "The point is outside the planner map bounds.";
+    else if (blocked_boundary)
+      rejection_reason = "The exact goal touches an unknown or blocked voxel boundary.";
     else if (map->getOccupancy(requested) > 0)
       rejection_reason = "The goal voxel is occupied in the map. Move the marker into free space.";
     else if (known_free_only ? map->isUnseen(requested) : map->isUnknown(requested))
@@ -1143,7 +1150,22 @@ namespace ego_planner
     if (!global_astar && rejection_reason.empty())
       path.push_back(requested);
 
-    if (!rejection_reason.empty())
+    if (blocked_boundary && allow_offer)
+    {
+      for (const auto &center : nearby_centers)
+      {
+        if (std::chrono::steady_clock::now() >= deadline)
+          break;
+        if ((center - requested).norm() <= tolerance && (center - odom_pos_).norm() >= 0.25 &&
+            map->searchFreePath(odom_pos_, center, path, true, deadline, &search_limit_hit))
+        {
+          *suggestion_type = Response::SUGGESTION_VOXEL_CENTER;
+          break;
+        }
+      }
+    }
+
+    if (!rejection_reason.empty() && path.empty())
     {
       if (!(tolerance > 0.0))
         return {};
@@ -1204,6 +1226,9 @@ namespace ego_planner
         return {};
       }
     }
+
+    if (suggestion_type && !rejection_reason.empty() && *suggestion_type == Response::SUGGESTION_NONE)
+      *suggestion_type = Response::SUGGESTION_FRONTIER;
 
     nav_msgs::msg::Path plan;
     plan.header.frame_id = "map";
