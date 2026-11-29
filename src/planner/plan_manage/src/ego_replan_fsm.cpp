@@ -240,7 +240,7 @@ namespace ego_planner
 
       auto &reference = planner_manager_->global_data_;
       vector<Eigen::Vector3d> global_path;
-      if (reference.hasGridRoute() && !reference.polynomial_clear_)
+      if (reference.hasGridRoute() && !reference.hasSmoothReference())
       {
         global_path = reference.usesSimplifiedReference() ? reference.simplified_route_ : reference.raw_route_;
       }

@@ -39,9 +39,9 @@ namespace ego_planner
 
     void initPlanModules(rclcpp::Node::SharedPtr &node, PlanningVisualization::Ptr vis = NULL);
 
-    void deliverTrajToOptimizer(void) { bspline_optimizer_->setSwarmTrajs(&swarm_trajs_buf_); };
+    void deliverTrajToOptimizer(void) { bspline_optimizer_->setSwarmTrajs(&swarm_trajs_buf_); global_optimizer_->setSwarmTrajs(&swarm_trajs_buf_); };
 
-    void setDroneIdtoOpt(void) { bspline_optimizer_->setDroneId(pp_.drone_id); }
+    void setDroneIdtoOpt(void) { bspline_optimizer_->setDroneId(pp_.drone_id); global_optimizer_->setDroneId(pp_.drone_id); }
 
     double getSwarmClearance(void) { return bspline_optimizer_->getSwarmClearance(); }
 
@@ -62,12 +62,15 @@ namespace ego_planner
 
     // ros::Publisher obj_pub_; //zx-todo 
 
-    BsplineOptimizer::Ptr bspline_optimizer_;
+    BsplineOptimizer::Ptr bspline_optimizer_, global_optimizer_;
 
     int continous_failures_count_{0};
 
     bool sampleTrackingReference(std::vector<Eigen::Vector3d> &points);
-    bool validateGlobalPolynomial(PolynomialTraj &trajectory, const Eigen::Vector3d &start);
+    bool validateGlobalSpline(UniformBspline &spline, double begin, double end,
+                              std::chrono::steady_clock::time_point deadline);
+    bool optimizeGlobalSpline(GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
+                              const vector<Eigen::Vector3d> &derivatives);
     bool sampleGridRoute(const Eigen::Vector3d &start, const Eigen::Vector3d &end,
                          vector<Eigen::Vector3d> &samples);
 
@@ -76,7 +79,8 @@ namespace ego_planner
     void reparamBspline(UniformBspline &bspline, vector<Eigen::Vector3d> &start_end_derivative, double ratio, Eigen::MatrixXd &ctrl_pts, double &dt,
                         double &time_inc);
 
-    bool refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points);
+    bool refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points,
+                        BsplineOptimizer *optimizer = nullptr);
 
     // !SECTION stable
 

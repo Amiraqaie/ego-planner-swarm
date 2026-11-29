@@ -29,7 +29,8 @@ int main(int argc, char **argv)
   try
   {
     BsplineOptimizer optimizer;
-    optimizer.setParam(rclcpp::Node::make_shared("global_tracking_cost_test"));
+    const auto tracking_options = rclcpp::NodeOptions().append_parameter_override("optimization/global_tracking_enabled", true);
+    optimizer.setParam(rclcpp::Node::make_shared("global_tracking_cost_test", tracking_options));
     const std::vector<Eigen::Vector3d> reference{{0, 0, 0}, {0, 0, 0}, {10, 0, 0}};
     optimizer.setGlobalTrackingReference(reference);
 

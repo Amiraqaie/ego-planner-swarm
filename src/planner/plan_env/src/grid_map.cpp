@@ -398,6 +398,19 @@ void GridMap::updateSoftClearance()
   }
 }
 
+double GridMap::cappedObstacleClearance(const Eigen::Vector3d &pos)
+{
+  if (!pos.allFinite() || !isInMap(pos) || getInflateOccupancy(pos) != 0)
+    return 0.0;
+  if (!hasSoftClearance())
+    return std::numeric_limits<double>::quiet_NaN();
+  Eigen::Vector3i index;
+  posToIndex(pos, index);
+  const double cost = clearance_cost_[toAddress(index)];
+  return mp_.soft_clearance_radius_ *
+      std::clamp(1.0 - std::sqrt(cost / mp_.soft_clearance_weight_), 0.0, 1.0);
+}
+
 double GridMap::softClearanceCost(const Eigen::Vector3d &pos, Eigen::Vector3d &gradient)
 {
   gradient.setZero();

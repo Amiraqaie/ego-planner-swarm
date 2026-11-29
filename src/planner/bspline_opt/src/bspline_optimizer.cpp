@@ -8,25 +8,31 @@ namespace ego_planner
   void BsplineOptimizer::setParam(rclcpp::Node::SharedPtr node)
   {
 
-    node->declare_parameter("optimization/lambda_smooth", -1.0);
-    node->declare_parameter("optimization/lambda_collision", -1.0);
-    node->declare_parameter("optimization/lambda_feasibility", -1.0);
-    node->declare_parameter("optimization/lambda_fitness", -1.0);
+    const auto parameter = [&](const char *name, auto fallback) {
+      if (node->has_parameter(name))
+        return node->get_parameter(name).get_value<decltype(fallback)>();
+      return node->declare_parameter(name, fallback);
+    };
 
-    node->declare_parameter("optimization/dist0", -1.0);
-    node->declare_parameter("optimization/swarm_clearance", -1.0);
-    node->declare_parameter("optimization/max_vel", -1.0);
-    node->declare_parameter("optimization/max_acc", -1.0);
+    parameter("optimization/lambda_smooth", -1.0);
+    parameter("optimization/lambda_collision", -1.0);
+    parameter("optimization/lambda_feasibility", -1.0);
+    parameter("optimization/lambda_fitness", -1.0);
 
-    global_tracking_enabled_ = node->declare_parameter("optimization/global_tracking_enabled", true);
-    global_tracking_weight_ = node->declare_parameter("optimization/global_tracking_weight", 1.0);
-    global_tracking_tolerance_ = node->declare_parameter("optimization/global_tracking_tolerance", 0.4);
+    parameter("optimization/dist0", -1.0);
+    parameter("optimization/swarm_clearance", -1.0);
+    parameter("optimization/max_vel", -1.0);
+    parameter("optimization/max_acc", -1.0);
+
+    global_tracking_enabled_ = parameter("optimization/global_tracking_enabled", false);
+    global_tracking_weight_ = parameter("optimization/global_tracking_weight", 1.0);
+    global_tracking_tolerance_ = parameter("optimization/global_tracking_tolerance", 0.4);
     if (!std::isfinite(global_tracking_weight_) || global_tracking_weight_ < 0.0 ||
         !std::isfinite(global_tracking_tolerance_) || global_tracking_tolerance_ < 0.0)
       throw std::invalid_argument("Global tracking weight and tolerance must be finite and nonnegative");
 
-    node->declare_parameter("optimization/order", 3);
-    collision_check_fraction_ = node->declare_parameter("planning/collision_check_fraction", 1.0);
+    parameter("optimization/order", 3);
+    collision_check_fraction_ = parameter("planning/collision_check_fraction", 1.0);
     if (!std::isfinite(collision_check_fraction_) || collision_check_fraction_ <= 0.0 ||
         collision_check_fraction_ > 1.0)
       throw std::invalid_argument("planning/collision_check_fraction must be in (0, 1]");
@@ -621,7 +627,7 @@ namespace ego_planner
   bool BsplineOptimizer::assignCollisionGuide(const Eigen::MatrixXd &points, int first, int last,
                                               int lower, int upper)
   {
-    if (last <= first || lower > upper)
+    if (expired() || last <= first || lower > upper)
       return false;
     if (reference_)
     {
@@ -638,7 +644,7 @@ namespace ego_planner
     ++diagnostics_.local_attempts;
     const auto start = std::chrono::steady_clock::now();
     vector<Eigen::Vector3d> guide;
-    const bool found = a_star_->search(points.col(first), points.col(last), guide);
+    const bool found = a_star_->search(points.col(first), points.col(last), guide, deadline_);
     diagnostics_.local_search_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
     if (!found)
@@ -906,7 +912,7 @@ namespace ego_planner
     BsplineOptimizer *opt = reinterpret_cast<BsplineOptimizer *>(func_data);
     // cout << "k=" << k << endl;
     // cout << "opt->flag_continue_to_optimize_=" << opt->flag_continue_to_optimize_ << endl;
-    return (opt->force_stop_type_ == STOP_FOR_ERROR || opt->force_stop_type_ == STOP_FOR_REBOUND);
+    return opt->expired() || opt->force_stop_type_ == STOP_FOR_ERROR || opt->force_stop_type_ == STOP_FOR_REBOUND;
   }
 
   // 利用combineCostRebound计算损失
@@ -1612,7 +1618,7 @@ namespace ego_planner
     for (time = 0.0;; time = std::min(time + step, end))
     {
       const Eigen::Vector3d position = trajectory.evaluateDeBoorT(time);
-      if (!position.allFinite() || grid_map_->getInflateOccupancy(position))
+      if (expired() || !position.allFinite() || grid_map_->getInflateOccupancy(position))
         return true;
       if (time >= end)
         return false;
@@ -1623,10 +1629,11 @@ namespace ego_planner
   {
     iter_num_ = 0;
     int start_id = order_;
-    // int end_id = this->cps_.size - order_; //Fixed end
-    int end_id = this->cps_.size; // Free end
+    const int end_id = fixed_end_ ? cps_.size - order_ : cps_.size;
     // 变量个数
     variable_num_ = 3 * (end_id - start_id);
+    if (variable_num_ <= 0 || expired())
+      return false;
 
     rclcpp::Time t0 = rclcpp::Clock().now(), t1, t2;
     int restart_nums = 0, rebound_times = 0;
@@ -1659,6 +1666,8 @@ namespace ego_planner
       t1 = rclcpp::Clock().now();
       // 执行优化
       int result = lbfgs::lbfgs_optimize(variable_num_, q, &final_cost, BsplineOptimizer::costFunctionRebound, NULL, BsplineOptimizer::earlyExit, this, &lbfgs_params);
+      if (expired())
+        return false;
       t2 = rclcpp::Clock().now();
       double time_ms = (t2 - t1).seconds() * 1000;
       double total_time_ms = (t2 - t0).seconds() * 1000;
@@ -1787,6 +1796,8 @@ namespace ego_planner
     int start_id = order_;
     int end_id = this->cps_.points.cols() - order_;
     variable_num_ = 3 * (end_id - start_id);
+    if (variable_num_ <= 0 || expired())
+      return false;
 
     double q[variable_num_];
     double final_cost;
@@ -1795,6 +1806,7 @@ namespace ego_planner
 
     double origin_lambda4 = lambda4_;
     bool flag_safe = true;
+    force_stop_type_ = DONT_STOP;
     int iter_count = 0;
     do
     {
@@ -1804,7 +1816,7 @@ namespace ego_planner
       lbfgs_params.max_iterations = 200;
       lbfgs_params.g_epsilon = 0.001;
 
-      int result = lbfgs::lbfgs_optimize(variable_num_, q, &final_cost, BsplineOptimizer::costFunctionRefine, NULL, NULL, this, &lbfgs_params);
+      int result = lbfgs::lbfgs_optimize(variable_num_, q, &final_cost, BsplineOptimizer::costFunctionRefine, NULL, fixed_end_ ? BsplineOptimizer::earlyExit : nullptr, this, &lbfgs_params);
       if (result == lbfgs::LBFGS_CONVERGENCE ||
           result == lbfgs::LBFGSERR_MAXIMUMITERATION ||
           result == lbfgs::LBFGS_ALREADY_MINIMIZED ||
@@ -1837,6 +1849,51 @@ namespace ego_planner
   }
 
   // 计算损失
+  double BsplineOptimizer::reboundCollisionCost()
+  {
+    double collision;
+    Eigen::MatrixXd gradient = Eigen::MatrixXd::Zero(3, cps_.points.cols());
+    const auto saved = force_stop_type_;
+    calcDistanceCostRebound(cps_.points, collision, gradient, 0, 0.0);
+    force_stop_type_ = saved;
+    return collision / (cps_.points.cols() - 3);
+  }
+
+  void BsplineOptimizer::logCostBreakdown(const char *label, UniformBspline &spline, double elapsed_ms,
+                                          double rebound_collision)
+  {
+    const auto &q = spline.getControlPoint();
+    Eigen::MatrixXd gradient = Eigen::MatrixXd::Zero(3, q.cols());
+    double smoothness, feasibility, terminal, clearance = 0.0;
+    const double saved_interval = bspline_interval_;
+    bspline_interval_ = spline.getInterval();
+    calcSmoothnessCost(q, smoothness, gradient);
+    calcFeasibilityCost(q, feasibility, gradient);
+    calcTerminalCost(q, terminal, gradient);
+    calcSoftClearanceCost(q, clearance, gradient);
+    bspline_interval_ = saved_interval;
+
+    const double duration = spline.getTimeSum();
+    const double step = collisionSampleStep(spline);
+    double minimum = std::numeric_limits<double>::quiet_NaN();
+    if (std::isfinite(duration) && step > 0.0)
+    {
+      const int count = static_cast<int>(std::clamp(std::ceil(duration / step), 1.0, 1024.0));
+      for (int i = 0; i <= count; ++i)
+      {
+        const double value = grid_map_->cappedObstacleClearance(spline.evaluateDeBoorT(duration * i / count));
+        if (std::isfinite(value))
+          minimum = std::isfinite(minimum) ? std::min(minimum, value) : value;
+      }
+    }
+    const double spans = q.cols() - 3;
+    RCLCPP_INFO(rclcpp::get_logger("ego_planner.optimization"),
+        "%s cp=%ld duration=%.3fs compute=%.3fms min_clearance_capped=%.3fm "
+        "smooth/span=%.6g collision/span=%.6g clearance=%.6g feasibility/span=%.6g terminal=%.6g",
+        label, static_cast<long>(q.cols()), duration, elapsed_ms, minimum,
+        smoothness / spans, rebound_collision, clearance, feasibility / spans, terminal);
+  }
+
   void BsplineOptimizer::combineCostRebound(const double *x, double *grad, double &f_combine, const int n)
   {
     // cout << "drone_id_=" << drone_id_ << endl;

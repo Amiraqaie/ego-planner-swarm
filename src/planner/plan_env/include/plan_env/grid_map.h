@@ -220,6 +220,7 @@ public:
   bool isUnseen(const Eigen::Vector3d &pos);   // not seen free, not obstacle
   bool isKnownFreePosition(const Eigen::Vector3d &pos);
   double softClearanceCost(const Eigen::Vector3d &pos, Eigen::Vector3d &gradient);
+  double cappedObstacleClearance(const Eigen::Vector3d &pos);
   bool hasSoftClearance() const { return !clearance_cost_.empty(); }
   bool waitingForOctomap() const { return mp_.obstacles_from_octomap_ && !md_.has_cloud_; }
   bool searchFreePath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,

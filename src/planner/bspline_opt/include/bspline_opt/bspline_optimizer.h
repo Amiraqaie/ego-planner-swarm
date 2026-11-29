@@ -126,6 +126,16 @@ namespace ego_planner
     bool hasGlobalTrackingReference() const { return global_tracking_reference_.size() >= 2; }
     void setGlobalTrackingReference(std::vector<Eigen::Vector3d> reference);
     void calcGlobalTrackingCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient) const;
+    void setGlobalBudget(std::chrono::steady_clock::time_point deadline)
+    {
+      deadline_ = deadline;
+      collision_check_fraction_ = 1.0;
+      fixed_end_ = true;
+    }
+    double reboundCollisionCost();
+    void clearGuideReference() { reference_ = nullptr; }
+    void logCostBreakdown(const char *label, UniformBspline &spline, double elapsed_ms,
+                          double rebound_collision);
     void beginReplan(const GlobalTrajData &reference, double interval);
     const ReplanDiagnostics &replanDiagnostics() const { return diagnostics_; }
     bool trajectoryInCollision(UniformBspline &trajectory);
@@ -144,6 +154,9 @@ namespace ego_planner
     double getCollisionCheckFraction() const { return collision_check_fraction_; }
 
   private:
+    bool expired() const { return std::chrono::steady_clock::now() >= deadline_; }
+    bool fixed_end_ = false;
+    std::chrono::steady_clock::time_point deadline_ = std::chrono::steady_clock::time_point::max();
     GridMap::Ptr grid_map_;
     fast_planner::ObjPredictor::Ptr moving_objs_;
     SwarmTrajData *swarm_trajs_{NULL}; // Can not use shared_ptr and no need to free

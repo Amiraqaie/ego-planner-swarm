@@ -2,6 +2,7 @@
 #define _PLAN_CONTAINER_H_
 
 #include <algorithm>
+#include <optional>
 #include <Eigen/Eigen>
 #include <vector>
 #include <rclcpp/rclcpp.hpp>
@@ -21,7 +22,24 @@ namespace ego_planner
     PolynomialTraj global_traj_;
     vector<Eigen::Vector3d> raw_route_, simplified_route_;
     vector<double> raw_times_, simplified_times_, local_knot_reference_times_;
-    bool polynomial_clear_ = false;
+    std::optional<UniformBspline> global_spline_, global_velocity_, global_acceleration_;
+    bool hasSmoothReference() const { return global_spline_.has_value(); }
+
+    void setGlobalSpline(const UniformBspline &spline)
+    {
+      global_spline_ = spline;
+      global_velocity_ = global_spline_->getDerivative();
+      global_acceleration_ = global_velocity_->getDerivative();
+      const double duration = global_spline_->getTimeSum();
+      for (auto *times : {&raw_times_, &simplified_times_})
+        if (!times->empty())
+        {
+          for (double &stamp : *times)
+            stamp *= duration / global_duration_;
+          times->back() = duration;
+        }
+      global_duration_ = duration;
+    }
     Eigen::Vector3d progress_position_ = Eigen::Vector3d::Zero();
     double local_reference_start_ = 0.0;
     double local_reference_end_ = 0.0;
@@ -35,11 +53,13 @@ namespace ego_planner
     }
 
     size_t rawEdge(double t) const { return routeEdge(raw_times_, t); }
-    bool usesSimplifiedReference() const { return !polynomial_clear_ && !simplified_times_.empty(); }
+    bool usesSimplifiedReference() const { return !hasSmoothReference() && !simplified_times_.empty(); }
 
     Eigen::Vector3d referencePosition(double t)
     {
-      if (!hasGridRoute() || polynomial_clear_)
+      if (global_spline_)
+        return global_spline_->evaluateDeBoorT(t);
+      if (!hasGridRoute())
         return getPosition(t);
       const auto &points = usesSimplifiedReference() ? simplified_route_ : raw_route_;
       const auto &times = usesSimplifiedReference() ? simplified_times_ : raw_times_;
@@ -50,7 +70,9 @@ namespace ego_planner
 
     Eigen::Vector3d referenceVelocity(double t)
     {
-      if (!hasGridRoute() || polynomial_clear_)
+      if (global_velocity_)
+        return global_velocity_->evaluateDeBoorT(t);
+      if (!hasGridRoute())
         return getVelocity(t);
       if (t >= global_duration_)
         return Eigen::Vector3d::Zero();
@@ -62,7 +84,9 @@ namespace ego_planner
 
     Eigen::Vector3d referenceAcceleration(double t)
     {
-      if (hasGridRoute() && !polynomial_clear_)
+      if (global_acceleration_)
+        return global_acceleration_->evaluateDeBoorT(t);
+      if (hasGridRoute())
         return Eigen::Vector3d::Zero();
       return getAcceleration(t);
     }
@@ -86,7 +110,16 @@ namespace ego_planner
       global_traj_ = traj;
       global_traj_.init();
       global_duration_ = global_traj_.getTimeSum();
+      resetReference(global_duration_, time);
+    }
+
+    void resetReference(double duration, const rclcpp::Time &time)
+    {
+      global_duration_ = duration;
       global_start_time_ = time;
+      global_spline_.reset();
+      global_velocity_.reset();
+      global_acceleration_.reset();
 
       local_traj_.clear();
       local_start_time_ = -1;
@@ -100,7 +133,6 @@ namespace ego_planner
       raw_times_.clear();
       simplified_times_.clear();
       local_knot_reference_times_.clear();
-      polynomial_clear_ = false;
     }
 
     void setLocalTraj(UniformBspline traj, double local_ts, double local_te, double time_inc)

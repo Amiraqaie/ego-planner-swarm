@@ -41,6 +41,11 @@ namespace ego_planner
     bspline_optimizer_->setEnvironment(grid_map_, obj_predictor_);
     bspline_optimizer_->a_star_ = std::make_shared<AStar>(grid_map_);
 
+    global_optimizer_ = std::make_unique<BsplineOptimizer>();
+    global_optimizer_->setParam(node);
+    global_optimizer_->setEnvironment(grid_map_, obj_predictor_);
+    global_optimizer_->a_star_ = std::make_shared<AStar>(grid_map_);
+
     visualization_ = vis;
   }
 
@@ -64,11 +69,25 @@ namespace ego_planner
         arc.push_back(arc.back() + distance);
       }
     };
-    const auto &positions = route.usesSimplifiedReference() ? route.simplified_route_ : route.raw_route_;
-    const auto &waypoint_times = route.usesSimplifiedReference() ? route.simplified_times_ : route.raw_times_;
-    for (size_t i = GlobalTrajData::routeEdge(waypoint_times, begin);
-         i < waypoint_times.size() && waypoint_times[i] < finish; ++i)
-      append(positions[i], waypoint_times[i]);
+    if (route.hasSmoothReference())
+    {
+      const double speed = route.global_velocity_->getMaxControlPointNorm();
+      const double count = std::ceil((finish - begin) * speed / (0.5 * grid_map_->getResolution()));
+      if (!std::isfinite(count) || count > 8192)
+        return false;
+      const int steps = std::max(1, static_cast<int>(count));
+      for (int i = 0; i <= steps; ++i)
+        append(route.referencePosition(begin + (finish - begin) * i / steps),
+               begin + (finish - begin) * i / steps);
+    }
+    else
+    {
+      const auto &positions = route.usesSimplifiedReference() ? route.simplified_route_ : route.raw_route_;
+      const auto &waypoint_times = route.usesSimplifiedReference() ? route.simplified_times_ : route.raw_times_;
+      for (size_t i = GlobalTrajData::routeEdge(waypoint_times, begin);
+           i < waypoint_times.size() && waypoint_times[i] < finish; ++i)
+        append(positions[i], waypoint_times[i]);
+    }
     append(end, finish);
     if (points.size() < 2 || !std::isfinite(arc.back()))
       return false;
@@ -279,16 +298,16 @@ namespace ego_planner
     vector<Eigen::Vector3d> tracking_reference;
     if (bspline_optimizer_->globalTrackingEnabled())
     {
-      if (!global_data_.polynomial_clear_)
+      if (!global_data_.hasSmoothReference())
         tracking_reason = global_data_.hasGridRoute()
             ? (global_data_.usesSimplifiedReference() ? "simplified A* reference" : "raw A* reference")
-            : "no validated global polynomial";
+            : "no validated global spline";
       else if (!global_data_.local_traj_.empty())
         tracking_reason = "active reference contains a local splice";
       else if (sampleTrackingReference(tracking_reference))
-        tracking_reason = "validated active global polynomial";
+        tracking_reason = "validated active global spline";
       else
-        tracking_reason = "polynomial subsection unavailable or blocked in the current map";
+        tracking_reason = "spline subsection unavailable or blocked in the current map";
     }
     bspline_optimizer_->setGlobalTrackingReference(std::move(tracking_reference));
     RCLCPP_DEBUG(tracking_logger, "Global tracking %s (%s)",
@@ -309,6 +328,7 @@ namespace ego_planner
     };
 
     UniformBspline pos;
+    double rebound_collision = 0.0;
     while (true)
     {
       bspline_optimizer_->beginReplan(global_data_, ts);
@@ -341,6 +361,7 @@ namespace ego_planner
             if (final_cost < min_cost)
             {
               min_cost = final_cost;
+              rebound_collision = bspline_optimizer_->reboundCollisionCost();
               ctrl_pts = ctrl_pts_temp;
             }
 
@@ -362,6 +383,8 @@ namespace ego_planner
       else
       {
         flag_step_1_success = bspline_optimizer_->BsplineOptimizeTrajRebound(ctrl_pts, ts);
+        if (flag_step_1_success)
+          rebound_collision = bspline_optimizer_->reboundCollisionCost();
         t_opt = rclcpp::Clock().now() - t_start;
         // static int vis_id = 0;
         visualization_->displayInitPathList(point_set, 0.2, 0);
@@ -445,8 +468,9 @@ namespace ego_planner
                                          pos.evaluateDeBoorT(0.0);
     RCLCPP_INFO(rclcpp::get_logger("ego_planner.seed"),
         "Seed=%s duration=%.3fs first_second=%.3fm local_astar=%u reused_guides=%u",
-        route_seed ? "global geometry" : (polynomial_seed ? "original polynomial" : "previous spline"),
+        route_seed ? (global_data_.hasSmoothReference() ? "global spline geometry" : "global route geometry") : (polynomial_seed ? "original polynomial" : "previous spline"),
         duration, displacement.norm(), diagnostics.local_attempts, diagnostics.reuse_successes);
+    bspline_optimizer_->logCostBreakdown("local", pos, (t_init + t_opt + t_refine).seconds() * 1000.0, rebound_collision);
     // save planned results
     updateTrajInfo(pos, rclcpp::Clock().now());
 
@@ -503,89 +527,174 @@ namespace ego_planner
     return false;
   }
 
-  bool EGOPlannerManager::sampleTrackingReference(vector<Eigen::Vector3d> &points)
+  namespace
   {
-    auto &reference = global_data_;
-    const double begin = reference.local_reference_start_;
-    const double end = reference.local_reference_end_;
-    const auto times = reference.global_traj_.getTimes();
-    const double resolution = grid_map_->getResolution();
-    if (!std::isfinite(begin) || !std::isfinite(end) || begin < 0.0 || end <= begin ||
-        end > reference.global_duration_ || !std::isfinite(resolution) || resolution <= 0.0)
+  // Fix the three boundary control points of a uniform cubic spline.
+  void fixBoundary(Eigen::MatrixXd &q, double dt, const Eigen::Vector3d &position,
+                   const Eigen::Vector3d &velocity, const Eigen::Vector3d &acceleration, bool end)
+  {
+    const Eigen::Index center = end ? q.cols() - 2 : 1;
+    const Eigen::Vector3d a = dt * dt * acceleration;
+    q.col(center) = position - a / 6.0;
+    q.col(center - 1) = position + a / 3.0 - dt * velocity;
+    q.col(center + 1) = position + a / 3.0 + dt * velocity;
+  }
+
+  using Cubic = Eigen::Matrix<double, 3, 4>;
+  // The convex hull of a cubic Bezier segment contains every curve point.
+  // Subdivision tightens the hull at voxel boundaries and remains conservative.
+  bool freeBezier(GridMap &map, const Cubic &curve, int depth,
+                  std::chrono::steady_clock::time_point deadline)
+  {
+    if (std::chrono::steady_clock::now() >= deadline)
+      return false;
+    const Eigen::Vector3d minimum = curve.rowwise().minCoeff();
+    const Eigen::Vector3d maximum = curve.rowwise().maxCoeff();
+    if (!minimum.allFinite() || !maximum.allFinite() ||
+        !map.isInMap(minimum) || !map.isInMap(maximum))
       return false;
 
-    const auto cx = reference.global_traj_.getCoef(0);
-    const auto cy = reference.global_traj_.getCoef(1);
-    const auto cz = reference.global_traj_.getCoef(2);
-    vector<Eigen::Vector3d> checked{reference.referencePosition(begin)};
-    double elapsed = 0.0;
-    for (size_t i = 0; i < times.size() && elapsed < end; ++i)
-    {
-      const double from = std::max(begin, elapsed);
-      const double to = std::min(end, elapsed + times[i]);
-      if (from < to)
-      {
-        double speed_bound = 0.0;
-        for (size_t j = 0; j + 1 < cx[i].size(); ++j)
+    Eigen::Vector3i lo, hi;
+    map.posToIndex(minimum, lo);
+    map.posToIndex(maximum, hi);
+    bool free = true;
+    for (int x = lo.x(); x <= hi.x() && free; ++x)
+      for (int y = lo.y(); y <= hi.y() && free; ++y)
+        for (int z = lo.z(); z <= hi.z(); ++z)
         {
-          const int power = cx[i].size() - j - 1;
-          const Eigen::Vector3d coefficient(cx[i][j], cy[i][j], cz[i][j]);
-          speed_bound += power * coefficient.norm() * std::pow(to - elapsed, power - 1);
-        }
-        const double count = std::ceil((to - from) * std::max(20.0, 2.0 * speed_bound / resolution));
-        if (!std::isfinite(count) || count + checked.size() > 200000)
-          return false;
-        const int samples = std::max(1, static_cast<int>(count));
-        for (int j = 1; j <= samples; ++j)
-        {
-          const Eigen::Vector3d point = reference.referencePosition(j == samples ? to : from + (to - from) * j / samples);
-          if (!std::isfinite(grid_map_->segmentCost(checked.back(), point, true)))
+          Eigen::Vector3d center;
+          map.indexToPos(Eigen::Vector3i(x, y, z), center);
+          if (std::chrono::steady_clock::now() >= deadline)
             return false;
-          checked.push_back(point);
+          if (!map.isKnownFreePosition(center))
+          {
+            free = false;
+            break;
+          }
         }
-      }
-      elapsed += times[i];
-    }
-    if (checked.size() < 2 || elapsed + 1e-9 < end)
+    if (free || depth == 0 || lo == hi)
+      return free;
+
+    const Eigen::Vector3d a = (curve.col(0) + curve.col(1)) / 2.0;
+    const Eigen::Vector3d b = (curve.col(1) + curve.col(2)) / 2.0;
+    const Eigen::Vector3d c = (curve.col(2) + curve.col(3)) / 2.0;
+    const Eigen::Vector3d d = (a + b) / 2.0, e = (b + c) / 2.0, mid = (d + e) / 2.0;
+    Cubic left, right;
+    left << curve.col(0), a, d, mid;
+    right << mid, e, c, curve.col(3);
+    return freeBezier(map, left, depth - 1, deadline) &&
+           freeBezier(map, right, depth - 1, deadline);
+  }
+  }
+
+  bool EGOPlannerManager::validateGlobalSpline(UniformBspline &spline, double begin, double end,
+                                               std::chrono::steady_clock::time_point deadline)
+  {
+    const Eigen::MatrixXd q = spline.getControlPoint();
+    const double dt = spline.getInterval();
+    if (!q.allFinite() || !std::isfinite(dt) || dt <= 0.0 || !std::isfinite(begin) ||
+        !std::isfinite(end) || begin < 0.0 || end <= begin || end > spline.getTimeSum() + 1e-8)
       return false;
-    points = std::move(checked);
+    for (Eigen::Index i = 0; i + 3 < q.cols(); ++i)
+    {
+      if ((i + 1) * dt < begin || i * dt > end)
+        continue;
+      const auto a = q.col(i), b = q.col(i + 1), c = q.col(i + 2), d = q.col(i + 3);
+      Cubic curve;
+      curve << (a + 4 * b + c) / 6.0, (2 * b + c) / 3.0,
+               (b + 2 * c) / 3.0, (b + 4 * c + d) / 6.0;
+      if (!freeBezier(*grid_map_, curve, 12, deadline))
+        return false;
+    }
+    return q.cols() >= 4;
+  }
+
+  bool EGOPlannerManager::sampleTrackingReference(vector<Eigen::Vector3d> &points)
+  {
+    auto &route = global_data_;
+    const double begin = route.local_reference_start_, end = route.local_reference_end_;
+    const double speed = route.global_velocity_->getMaxControlPointNorm();
+    const double count = std::ceil((end - begin) * speed / (0.5 * grid_map_->getResolution()));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+    if (!std::isfinite(count) || count > 8192 ||
+        !validateGlobalSpline(*route.global_spline_, begin, end, deadline))
+      return false;
+    const int samples = std::max(1, static_cast<int>(count));
+    for (int i = 0; i <= samples; ++i)
+      points.push_back(route.referencePosition(begin + (end - begin) * i / samples));
     return true;
   }
 
-  bool EGOPlannerManager::validateGlobalPolynomial(PolynomialTraj &trajectory, const Eigen::Vector3d &start)
+  bool EGOPlannerManager::optimizeGlobalSpline(GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
+                                               const vector<Eigen::Vector3d> &derivatives)
   {
-    const auto times = trajectory.getTimes();
-    const auto cx = trajectory.getCoef(0);
-    const auto cy = trajectory.getCoef(1);
-    const auto cz = trajectory.getCoef(2);
-    Eigen::Vector3i start_voxel;
-    grid_map_->posToIndex(start, start_voxel);
-    const double resolution = grid_map_->getResolution();
-    double elapsed = 0.0;
-    Eigen::Vector3d previous = start;
-    for (size_t i = 0; i < times.size(); ++i)
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    // The ROS executor also runs the local safety timer. Cap work on this
+    // optional mission-reference stage and fall back to the checked route.
+    const auto deadline = start + std::chrono::milliseconds(15);
+    vector<double> arc{0.0};
+    for (size_t i = 1; i < points.size(); ++i)
     {
-      // Triangle inequality on the velocity polynomial over this segment.
-      double speed_bound = 0.0;
-      for (size_t j = 0; j + 1 < cx[i].size(); ++j)
-      {
-        const int power = cx[i].size() - j - 1;
-        const Eigen::Vector3d coefficient(cx[i][j], cy[i][j], cz[i][j]);
-        speed_bound += power * coefficient.norm() * std::pow(times[i], power - 1);
-      }
-      const double count = std::ceil(times[i] * std::max(20.0, 2.0 * speed_bound / resolution));
-      if (!std::isfinite(count) || count > 200000)
+      if (Clock::now() >= deadline)
         return false;
-      const int samples = std::max(1, static_cast<int>(count));
-      for (int j = 1; j <= samples; ++j)
-      {
-        const Eigen::Vector3d point = trajectory.evaluate(elapsed + times[i] * j / samples);
-        if (!std::isfinite(grid_map_->segmentCost(previous, point, true, &start_voxel)))
-          return false;
-        previous = point;
-      }
-      elapsed += times[i];
+      arc.push_back(arc.back() + (points[i] - points[i - 1]).norm());
     }
+    const double count = std::ceil(arc.back() / pp_.ctrl_pt_dist) + 1.0;
+    if (!std::isfinite(count) || count > 64 || arc.back() <= 0.0 ||
+        pp_.ctrl_pt_dist <= 0.0 || pp_.max_vel_ <= 0.0)
+      return false;
+
+    const int samples = std::max(7, static_cast<int>(count));
+    vector<Eigen::Vector3d> sampled{points.front()};
+    size_t edge = 1;
+    for (int i = 1; i < samples - 1; ++i)
+    {
+      const double distance = arc.back() * i / (samples - 1);
+      while (edge + 1 < arc.size() && arc[edge] < distance)
+        ++edge;
+      const double u = (distance - arc[edge - 1]) / (arc[edge] - arc[edge - 1]);
+      sampled.push_back(points[edge - 1] + u * (points[edge] - points[edge - 1]));
+    }
+    sampled.push_back(points.back());
+    double dt = 1.5 * arc.back() / ((samples - 1) * pp_.max_vel_);
+    Eigen::MatrixXd q;
+    UniformBspline::parameterizeToBspline(dt, sampled, derivatives, q);
+    fixBoundary(q, dt, points.front(), derivatives[0], derivatives[2], false);
+    fixBoundary(q, dt, points.back(), derivatives[1], derivatives[3], true);
+
+    route.local_reference_start_ = 0.0;
+    route.local_reference_end_ = route.global_duration_;
+    global_optimizer_->setGlobalBudget(deadline);
+    global_optimizer_->setLocalTargetPt(points.back());
+    global_optimizer_->beginReplan(route, dt);
+    global_optimizer_->initControlPoints(q, true);
+    const bool optimized = Clock::now() < deadline && global_optimizer_->BsplineOptimizeTrajRebound(q, dt);
+    global_optimizer_->clearGuideReference();
+    if (!optimized)
+      return false;
+    const double rebound_collision = global_optimizer_->reboundCollisionCost();
+
+    UniformBspline spline(q, 3, dt);
+    spline.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+    double ratio;
+    if (!spline.checkFeasibility(ratio, false))
+    {
+      auto boundary = derivatives;
+      if (Clock::now() >= deadline ||
+          !refineTrajAlgo(spline, boundary, ratio, dt, q, global_optimizer_.get()))
+        return false;
+      spline = UniformBspline(q, 3, dt);
+      spline.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+      if (!spline.checkFeasibility(ratio, false))
+        return false;
+    }
+
+    if (!validateGlobalSpline(spline, 0.0, spline.getTimeSum(), deadline))
+      return false;
+    route.setGlobalSpline(spline);
+    global_optimizer_->logCostBreakdown("global", spline,
+        std::chrono::duration<double, std::milli>(Clock::now() - start).count(), rebound_collision);
     return true;
   }
 
@@ -594,7 +703,8 @@ namespace ego_planner
                                                   const vector<Eigen::Vector3d> &raw_route)
   {
 
-    // generate global reference trajectory
+    if (waypoints.empty() || raw_route.size() < 2)
+      return false;
 
     vector<Eigen::Vector3d> points;
     points.push_back(start_pos);
@@ -656,16 +766,8 @@ namespace ego_planner
     if (!time.allFinite() || (time.array() <= 1e-6).any())
       return false;
 
-    PolynomialTraj gl_traj;
-    if (pos.cols() >= 3)
-      gl_traj = PolynomialTraj::minSnapTraj(pos, start_vel, end_vel, start_acc, end_acc, time);
-    else if (pos.cols() == 2)
-      gl_traj = PolynomialTraj::one_segment_traj_gen(start_pos, start_vel, start_acc, pos.col(1), end_vel, end_acc, time(0));
-    else
-      return false;
-
     // Shortcut points are an ordered subsequence of the raw lattice route.
-    // Map each raw arc to the corresponding polynomial waypoint times.
+    // Map each raw arc to the corresponding waypoint times for guide reuse.
     vector<double> raw_times(raw_route.size(), 0.0), simplified_times{0.0};
     size_t raw_begin = 0;
     double from = 0.0;
@@ -693,9 +795,6 @@ namespace ego_planner
     if (raw_begin + 1 != raw_route.size())
       return false;
 
-    // A free waypoint sequence can still yield a polynomial that cuts a corner.
-    gl_traj.init();
-    const bool polynomial_clear = validateGlobalPolynomial(gl_traj, start_pos);
     Eigen::Vector3i start_voxel;
     grid_map_->posToIndex(start_pos, start_voxel);
     const double resolution = grid_map_->getResolution();
@@ -730,7 +829,6 @@ namespace ego_planner
       return true;
     };
     bool simplified_clear = false;
-    if (!polynomial_clear)
     {
       // Keep the original shortcut endpoints. If a shortcut grazes a
       // blocked voxel, retry shorter edges on just that raw subsection.
@@ -763,22 +861,26 @@ namespace ego_planner
         simplified_times = std::move(checked_times);
       }
     }
-    global_data_.setGlobalTraj(gl_traj, rclcpp::Clock().now());
-    global_data_.raw_route_ = raw_route;
-    global_data_.simplified_route_ = std::move(points);
-    raw_times.back() = global_data_.global_duration_;
-    global_data_.raw_times_ = std::move(raw_times);
+    GlobalTrajData route;
+    route.resetReference(from, rclcpp::Clock().now());
+    route.raw_route_ = raw_route;
+    route.simplified_route_ = std::move(points);
+    raw_times.back() = from;
+    route.raw_times_ = std::move(raw_times);
     if (simplified_clear)
     {
-      simplified_times.back() = global_data_.global_duration_;
-      global_data_.simplified_times_ = std::move(simplified_times);
+      simplified_times.back() = from;
+      route.simplified_times_ = std::move(simplified_times);
     }
-    global_data_.polynomial_clear_ = polynomial_clear;
-    global_data_.progress_position_ = start_pos;
-    if (!polynomial_clear)
+    route.progress_position_ = start_pos;
+    const auto &seed = simplified_clear ? route.simplified_route_ : route.raw_route_;
+    if (!optimizeGlobalSpline(route, seed, {start_vel, end_vel, start_acc, end_acc}))
       RCLCPP_WARN(rclcpp::get_logger("ego_planner"),
-                  "Global polynomial intersects blocked space; using %s A* route as reference",
-                  simplified_clear ? "the validated simplified" : "the raw");
+          "Global B-spline unavailable within its validation and compute budget; using %s A* route",
+          simplified_clear ? "the validated simplified" : "the raw");
+
+    route.local_reference_start_ = route.local_reference_end_ = 0.0;
+    global_data_ = std::move(route);
 
     return true;
   }
@@ -850,7 +952,7 @@ namespace ego_planner
     return true;
   }
 
-  bool EGOPlannerManager::refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points)
+  bool EGOPlannerManager::refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points, BsplineOptimizer *optimizer)
   {
     double t_inc;
 
@@ -859,14 +961,25 @@ namespace ego_planner
     // std::cout << "ratio: " << ratio << std::endl;
     reparamBspline(traj, start_end_derivative, ratio, ctrl_pts, ts, t_inc);
 
+    if (optimizer)
+    {
+      fixBoundary(ctrl_pts, ts, traj.evaluateDeBoorT(0.0),
+                  start_end_derivative[0], start_end_derivative[2], false);
+      fixBoundary(ctrl_pts, ts, traj.evaluateDeBoorT(traj.getTimeSum()),
+                  start_end_derivative[1], start_end_derivative[3], true);
+    }
+    else
+    {
+      optimizer = bspline_optimizer_.get();
+    }
     traj = UniformBspline(ctrl_pts, 3, ts);
 
     double t_step = traj.getTimeSum() / (ctrl_pts.cols() - 3);
-    bspline_optimizer_->ref_pts_.clear();
+    optimizer->ref_pts_.clear();
     for (double t = 0; t < traj.getTimeSum() + 1e-4; t += t_step)
-      bspline_optimizer_->ref_pts_.push_back(traj.evaluateDeBoorT(t));
+      optimizer->ref_pts_.push_back(traj.evaluateDeBoorT(t));
 
-    bool success = bspline_optimizer_->BsplineOptimizeTrajRefine(ctrl_pts, ts, optimal_control_points);
+    bool success = optimizer->BsplineOptimizeTrajRefine(ctrl_pts, ts, optimal_control_points);
 
     return success;
   }
