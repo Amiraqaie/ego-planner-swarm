@@ -1254,8 +1254,11 @@ namespace ego_planner
           return true;
         }
       }
-      if (exact)
+      if (exact || map->usesGlobalOctree())
+      {
+        RCLCPP_WARN(node_->get_logger(), "No usable connected global route through confident free space");
         return false;
+      }
       RCLCPP_WARN(node_->get_logger(), "Free-space A* failed, using straight line");
     }
     return planner_manager_->planGlobalTraj(

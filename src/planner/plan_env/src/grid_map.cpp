@@ -72,6 +72,20 @@ void GridMap::initMap(rclcpp::Node::SharedPtr node)
   node_->declare_parameter("grid_map/free_astar_stride", 2);
   node_->declare_parameter("grid_map/free_astar_max_nodes", 400000);
   node_->declare_parameter("grid_map/free_astar_max_seg", 3.0);
+  global_octree_enabled_ = node_->declare_parameter("grid_map/global_octree_enabled", true);
+  global_octree_depth_ = node_->declare_parameter("grid_map/global_octree_depth", 13);
+  global_octree_adaptive_ = node_->declare_parameter("grid_map/global_octree_adaptive", true);
+  global_octree_max_depth_ = node_->declare_parameter("grid_map/global_octree_max_depth", 15);
+  global_octree_free_probability_ = node_->declare_parameter("grid_map/global_octree_free_probability", 0.25);
+  global_octree_fallback_ = node_->declare_parameter("grid_map/global_octree_fallback_voxel", false);
+  if (global_octree_depth_ < 1 || global_octree_max_depth_ < global_octree_depth_ ||
+      global_octree_max_depth_ > static_cast<int>(std::numeric_limits<octomap::key_type>::digits) ||
+      !std::isfinite(global_octree_free_probability_) ||
+      global_octree_free_probability_ <= 0.0 || global_octree_free_probability_ >= 0.5)
+    throw std::invalid_argument("Invalid global octree depth range or free probability (must be in (0, 0.5))");
+  if (node_->declare_parameter("grid_map/global_octree_visualization", false))
+    global_octree_markers_ = node_->create_publisher<visualization_msgs::msg::MarkerArray>(
+        "grid_map/global_octree_graph", 1);
   node_->declare_parameter("grid_map/free_source", std::string("scan_cloud"));
 
   node_->get_parameter("grid_map/free_astar_stride", mp_.free_astar_stride_);
@@ -470,6 +484,8 @@ bool GridMap::searchFreePath(const Eigen::Vector3d &start, const Eigen::Vector3d
                              std::chrono::steady_clock::time_point deadline,
                              bool *search_limit_hit, std::vector<Eigen::Vector3d> *raw_path)
 {
+  if (global_octree_enabled_)
+    return searchOctreePath(start, goal, path, exact, deadline, search_limit_hit, raw_path);
   return searchPath(start, goal, path, exact, deadline, search_limit_hit, raw_path, false);
 }
 
@@ -483,11 +499,14 @@ bool GridMap::searchLocalPath(const Eigen::Vector3d &start, const Eigen::Vector3
 bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
                              std::vector<Eigen::Vector3d> &path, bool exact,
                              std::chrono::steady_clock::time_point deadline,
-                             bool *search_limit_hit, std::vector<Eigen::Vector3d> *raw_path, bool local)
+                             bool *search_limit_hit, std::vector<Eigen::Vector3d> *raw_path, bool local, const EdgeCost &confidence_edge,
+                             int remaining_nodes)
 {
+  const auto started = !local ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   path.clear();
   if (raw_path)
     raw_path->clear();
+  const int node_limit = remaining_nodes < 0 ? mp_.free_astar_max_nodes_ : remaining_nodes;
   const bool known_free = !local || useFreeSpaceOnly();
   if (search_limit_hit)
     *search_limit_hit = false;
@@ -499,7 +518,7 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
   const int ny = mp_.map_voxel_num_(1);
   const int nz = mp_.map_voxel_num_(2);
   const bool soft = hasSoftClearance();
-  const bool use_metric_cost = local || soft;
+  const bool use_metric_cost = local || soft || confidence_edge;
   const float infinity = std::numeric_limits<float>::infinity();
 
   auto passable = [&](const Eigen::Vector3i &id) {
@@ -517,7 +536,8 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
   posToIndex(goal, gi);
   // Only the global search may leave an unobserved starting voxel.
   auto edgeCost = [&](const Eigen::Vector3d &a, const Eigen::Vector3d &b) {
-    return segmentCost(a, b, known_free, exact && !local ? &si : nullptr);
+    return confidence_edge ? confidence_edge(a, b) :
+        segmentCost(a, b, known_free, exact && !local ? &si : nullptr);
   };
   const float direct = exact && (goal - start).norm() <= mp_.free_astar_max_seg_
       ? edgeCost(start, goal) : infinity;
@@ -553,7 +573,7 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
   float goal_cost = direct;
   float best_h = h(si);
 
-  while (!open.empty() && expanded < mp_.free_astar_max_nodes_)
+  while (!open.empty() && expanded < node_limit)
   {
     const Q cur = open.top();
     open.pop();
@@ -564,7 +584,7 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
     if (use_metric_cost && exact && cur.f >= goal_cost)
       break;
     ++expanded;
-    if (exact && (local || expanded % 128 == 0) && std::chrono::steady_clock::now() >= deadline)
+    if ((exact || confidence_edge) && (local || confidence_edge || expanded % 128 == 0) && std::chrono::steady_clock::now() >= deadline)
     {
       if (search_limit_hit)
         *search_limit_hit = true;
@@ -581,7 +601,7 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
       current = start;
     if ((id - gi).cwiseAbs().maxCoeff() <= s)
     {
-      const float tail = exact ? edgeCost(current, goal) : 0.0f;
+      const float tail = (exact || confidence_edge) ? edgeCost(current, goal) : 0.0f;
       if (std::isfinite(tail) && gc + tail < goal_cost)
       {
         goal_adr = cur.adr;
@@ -601,19 +621,24 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
           if (!passable(nb))
             continue;
           float step_cost = s * std::sqrt(static_cast<float>(dx * dx + dy * dy + dz * dz));
-          if (exact || soft)
+          const int na = toAddress(nb);
+          const auto it = g.find(na);
+          if (exact || soft || confidence_edge)
           {
             Eigen::Vector3d neighbor;
             indexToPos(nb, neighbor);
+            // Confidence-checked edges are more expensive. Skip one whose
+            // lower bound already cannot improve the recorded route.
+            if (confidence_edge && it != g.end() &&
+                it->second <= gc + (neighbor - current).norm() * mp_.resolution_inv_)
+              continue;
             const float checked = edgeCost(current, neighbor);
             if (!std::isfinite(checked))
               continue;
             if (use_metric_cost)
               step_cost = checked;
           }
-          const int na = toAddress(nb);
           const float ng = gc + step_cost;
-          auto it = g.find(na);
           if (it != g.end() && it->second <= ng)
             continue;
           g[na] = ng;
@@ -623,10 +648,15 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
   }
 
   const bool reached = goal_adr >= 0;
-  if (search_limit_hit && !reached && !open.empty() && expanded >= mp_.free_astar_max_nodes_)
+  if (search_limit_hit && !reached && !open.empty() && expanded >= node_limit)
     *search_limit_hit = true;
   if (exact && !reached)
+  {
+    if (!local)
+      RCLCPP_INFO(node_->get_logger(), "Voxel global A* expanded=%d search=%.3fms reached=0", expanded,
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
     return false;
+  }
   std::vector<Eigen::Vector3d> raw;
   for (int a = reached ? goal_adr : best; a != -1; a = parent[a])
   {
@@ -636,7 +666,7 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
   }
   std::reverse(raw.begin(), raw.end());
   raw.front() = start;
-  if (exact && reached)
+  if ((exact || confidence_edge) && reached)
   {
     if ((raw.back() - goal).norm() > 1e-6)
       raw.push_back(goal);
@@ -655,21 +685,43 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
     return reached;
   }
 
+  shortcutGlobalPath(raw, path, edgeCost, confidence_edge ? deadline : std::chrono::steady_clock::time_point::max());
+  RCLCPP_INFO(node_->get_logger(), "Voxel global A* expanded=%d search=%.3fms reached=%d", expanded,
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), reached);
+  return reached;
+}
+
+void GridMap::shortcutGlobalPath(const std::vector<Eigen::Vector3d> &raw, std::vector<Eigen::Vector3d> &path,
+                                 const EdgeCost &edgeCost, std::chrono::steady_clock::time_point deadline)
+{
   // Keep a shortcut only if it preserves the clearance benefit of the search.
+  const bool soft = hasSoftClearance();
   std::vector<double> prefix_cost;
   if (soft)
   {
     prefix_cost.assign(raw.size(), 0.0);
     for (size_t i = 1; i < raw.size(); ++i)
+    {
+      if (std::chrono::steady_clock::now() >= deadline)
+      {
+        path = raw;
+        return;
+      }
       prefix_cost[i] = prefix_cost[i - 1] + edgeCost(raw[i - 1], raw[i]);
+    }
   }
 
   path.push_back(raw.front());
   size_t i = 0;
   while (i + 1 < raw.size())
   {
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      path.insert(path.end(), raw.begin() + i + 1, raw.end());
+      break;
+    }
     size_t j = raw.size() - 1;
-    while (j > i + 1)
+    while (j > i + 1 && std::chrono::steady_clock::now() < deadline)
     {
       if ((raw[j] - raw[i]).norm() <= mp_.free_astar_max_seg_)
       {
@@ -679,10 +731,11 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
       }
       --j;
     }
+    if (std::chrono::steady_clock::now() >= deadline)
+      j = i + 1;
     path.push_back(raw[j]);
     i = j;
   }
-  return reached;
 }
 
 void GridMap::resetBuffer()
@@ -1410,10 +1463,21 @@ void GridMap::freeOctomapCallback(const octomap_msgs::msg::Octomap::ConstSharedP
 {
   const bool import_free = mp_.use_free_space_only_ && mp_.free_from_octomap_;
   const bool import_obstacles = mp_.obstacles_from_octomap_;
-  if ((!import_free && !import_obstacles) || msg->header.frame_id != mp_.frame_id_)
+  // Publish only after the dense occupancy and clearance field have been updated.
+  std::atomic_store(&octree_snapshot_, std::shared_ptr<const octomap::OcTree>{});
+  if ((!import_free && !import_obstacles) || msg->header.frame_id != mp_.frame_id_ || msg->binary)
     return;
 
-  std::unique_ptr<octomap::AbstractOcTree> abstract(octomap_msgs::fullMsgToMap(*msg));
+  std::unique_ptr<octomap::AbstractOcTree> abstract;
+  try
+  {
+    abstract.reset(octomap_msgs::fullMsgToMap(*msg));
+  }
+  catch (const std::exception &error)
+  {
+    RCLCPP_WARN(node_->get_logger(), "OctoMap deserialization failed: %s", error.what());
+    return;
+  }
   auto *tree = dynamic_cast<octomap::OcTree *>(abstract.get());
   if (!tree)
   {
@@ -1531,6 +1595,16 @@ void GridMap::freeOctomapCallback(const octomap_msgs::msg::Octomap::ConstSharedP
   }
   if (import_free)
     forceFreeAroundOdom();
+  const int depth = static_cast<int>(tree->getTreeDepth());
+  if (global_octree_enabled_ && tree->size() > 0 &&
+      global_octree_depth_ <= depth && global_octree_max_depth_ <= depth)
+  {
+    abstract.release();
+    std::atomic_store(&octree_snapshot_, std::shared_ptr<const octomap::OcTree>(tree));
+  }
+  else if (global_octree_enabled_ && global_octree_max_depth_ > depth)
+    RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                         "Configured global octree depths exceed the input tree depth (%d)", depth);
 }
 
 void GridMap::trimFreeBuffer()

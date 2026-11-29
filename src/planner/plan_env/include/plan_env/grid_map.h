@@ -2,6 +2,8 @@
 #define _GRID_MAP_H
 
 #include <chrono>
+#include <functional>
+#include <memory>
 #include <Eigen/Eigen>
 #include <Eigen/StdVector>
 #include <cv_bridge/cv_bridge.h>
@@ -15,6 +17,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <tuple>
 #include <visualization_msgs/msg/marker.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -229,6 +232,7 @@ public:
                         std::chrono::steady_clock::time_point::max(),
                       bool *search_limit_hit = nullptr,
                       std::vector<Eigen::Vector3d> *raw_path = nullptr);
+  bool usesGlobalOctree() const { return global_octree_enabled_; }
   bool searchLocalPath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
                        std::vector<Eigen::Vector3d> &path,
                        std::chrono::steady_clock::time_point deadline);
@@ -244,10 +248,24 @@ private:
   std::vector<float> clearance_cost_;
   std::vector<int> clearance_obstacles_;
   void updateSoftClearance();
+  using EdgeCost = std::function<float(const Eigen::Vector3d &, const Eigen::Vector3d &)>;
+  class OctreeSearch;
+  std::shared_ptr<const octomap::OcTree> octree_snapshot_;
+  bool global_octree_enabled_, global_octree_adaptive_, global_octree_fallback_;
+  int global_octree_depth_, global_octree_max_depth_;
+  double global_octree_free_probability_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr global_octree_markers_;
+  bool searchOctreePath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
+                        std::vector<Eigen::Vector3d> &path, bool exact,
+                        std::chrono::steady_clock::time_point deadline, bool *search_limit_hit,
+                        std::vector<Eigen::Vector3d> *raw_path);
+  void shortcutGlobalPath(const std::vector<Eigen::Vector3d> &raw, std::vector<Eigen::Vector3d> &path,
+                          const EdgeCost &edge_cost, std::chrono::steady_clock::time_point deadline);
   bool searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
                   std::vector<Eigen::Vector3d> &path, bool exact,
                   std::chrono::steady_clock::time_point deadline, bool *search_limit_hit,
-                  std::vector<Eigen::Vector3d> *raw_path, bool local);
+                  std::vector<Eigen::Vector3d> *raw_path, bool local, const EdgeCost &confidence_edge = {},
+                  int remaining_nodes = -1);
 
   // get depth image and camera pose
   void depthPoseCallback(const sensor_msgs::msg::Image::ConstPtr &img,

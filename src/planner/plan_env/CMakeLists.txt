@@ -65,7 +65,8 @@ ament_export_dependencies(
 )
 
 add_library( plan_env SHARED
-    src/grid_map.cpp 
+    src/grid_map.cpp
+    src/octree_search.cpp
     src/raycast.cpp
     src/obj_predictor.cpp 
     )
