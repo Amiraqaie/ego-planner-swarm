@@ -868,7 +868,7 @@ namespace ego_planner
   bool EGOReplanFSM::planFromCurrentTraj(const int trial_times /*=1*/)
   {
 
-    const auto *info = &planner_manager_->local_data_;
+    auto *info = &planner_manager_->local_data_;
     const auto elapsed = [info] {
       return (rclcpp::Clock().now() - info->start_time_).seconds();
     };
