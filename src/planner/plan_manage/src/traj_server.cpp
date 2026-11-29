@@ -396,6 +396,8 @@ int main(int argc, char **argv)
 
   rclcpp::spin(node);
   px4_offboard_.stop();
+  pos_cmd_pub.reset();
+  active_path_pub.reset();
   rclcpp::shutdown();
 
   return 0;
