@@ -574,6 +574,16 @@ namespace ego_planner
 
   void EGOReplanFSM::activateGlobalReference(const GlobalRequest &request, GlobalTrajData route)
   {
+    // A new goal may arrive while the completed spline is being checked
+    // against the live map. Commit the handoff in the same order as goal intake.
+    std::unique_lock<std::mutex> goal_lock(goal_input_mutex_);
+    if (newest_goal_)
+    {
+      if (!request.reroute)
+        reportGoal(request.reported_goal, GoalStatus::CANCELED, "Replaced by a newer goal.");
+      return;
+    }
+
     if (!request.reroute)
     {
       finishReportedGoal(GoalStatus::CANCELED, "Replaced by a newer goal.");
@@ -625,6 +635,8 @@ namespace ego_planner
     {
       changeFSMExecState(REPLAN_TRAJ, "GLOBAL");
     }
+
+    goal_lock.unlock();
 
     vector<Eigen::Vector3d> global_path;
     constexpr double step_size_t = 0.1;
