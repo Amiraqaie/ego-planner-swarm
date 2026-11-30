@@ -1627,6 +1627,8 @@ namespace ego_planner
 
   bool BsplineOptimizer::rebound_optimize(double &final_cost)
   {
+    rebound_failure_reason_ = "rebound could not produce a safe trajectory";
+    const auto failed_guides_before = diagnostics_.local_failures;
     iter_num_ = 0;
     int start_id = order_;
     const int end_id = fixed_end_ ? cps_.size - order_ : cps_.size;
@@ -1701,6 +1703,7 @@ namespace ego_planner
         flag_occ = firstCollision(traj, collision_time, collision_check_fraction_);
         if (flag_occ && collision_time <= bspline_interval_)
         {
+          rebound_failure_reason_ = "the trajectory starts in an obstacle";
           RCLCPP_WARN(rclcpp::get_logger("rebound_optimize"),
                       "Trajectory starts in an obstacle, t=%f", collision_time);
           return false;
@@ -1777,6 +1780,7 @@ namespace ego_planner
       }
       else
       {
+        rebound_failure_reason_ = lbfgs::lbfgs_strerror(result);
         RCLCPP_WARN(rclcpp::get_logger("rebound_optimize"), 
                                         "Solver error. Return = %d, %s. Skip this planning.", result, lbfgs::lbfgs_strerror(result));
         // while (rclcpp::ok());
@@ -1786,6 +1790,15 @@ namespace ego_planner
         ((flag_occ || ((min_ellip_dist_ != INIT_min_ellip_dist_) && (min_ellip_dist_ > swarm_clearance_))) && restart_nums < MAX_RESART_NUMS_SET) ||
         (flag_force_return && force_stop_type_ == STOP_FOR_REBOUND && rebound_times <= 20));
 
+    if (!success)
+    {
+      if (flag_occ && restart_nums >= MAX_RESART_NUMS_SET)
+        rebound_failure_reason_ = "the B-spline still intersects obstacles after rebound retries";
+      else if (rebound_times > 20)
+        rebound_failure_reason_ = diagnostics_.local_failures > failed_guides_before ?
+            "collision-guide search failed and rebound retries were exhausted" :
+            "rebound retries were exhausted";
+    }
     return success;
   }
 

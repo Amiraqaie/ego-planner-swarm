@@ -112,6 +112,7 @@ namespace ego_planner
     }
     
     swarm_trajs_pub_ = node_->create_publisher<traj_utils::msg::MultiBsplines>(pub_topic_name, 10);
+    goal_status_pub_ = node_->create_publisher<GoalStatus>("/ego/goal_status", 30);
     new_goal_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ego/new_goal", 10);
     broadcast_bspline_pub_ = node_->create_publisher<traj_utils::msg::Bspline>("planning/broadcast_bspline_from_planner", 10);
     broadcast_bspline_sub_ = node_->create_subscription<traj_utils::msg::Bspline>(
@@ -163,6 +164,7 @@ namespace ego_planner
           {
             if (msg->header.frame_id != "map")
             {
+              reportGoal(*msg, GoalStatus::REJECTED, "The goal must be in the map frame.");
               RCLCPP_WARN(node_->get_logger(), "3D goal ignored: expected the map frame.");
               return;
             }
@@ -232,11 +234,43 @@ namespace ego_planner
 
   void EGOReplanFSM::planNextWaypoint(const Eigen::Vector3d next_wp, bool restart, bool exact)
   {
-    requestGlobalReference({next_wp, restart, exact, false});
+    requestGlobalReference({next_wp, restart, exact, false, std::nullopt});
+  }
+
+  void EGOReplanFSM::reportGoal(const std::optional<geometry_msgs::msg::PoseStamped> &goal,
+                                 uint8_t stage, const std::string &detail)
+  {
+    if (goal)
+    {
+      GoalStatus update;
+      update.goal = *goal;
+      update.stage = stage;
+      update.detail = detail;
+      goal_status_pub_->publish(update);
+    }
+  }
+
+  void EGOReplanFSM::reportLocalGoal(uint8_t stage, const std::string &detail)
+  {
+    if (detail.empty() || detail == last_local_goal_status_)
+      return;
+    last_local_goal_status_ = detail;
+    reportGoal(active_reported_goal_, stage, detail);
+  }
+
+  void EGOReplanFSM::finishReportedGoal(uint8_t stage, const std::string &detail)
+  {
+    reportGoal(active_reported_goal_, stage, detail);
+    active_reported_goal_.reset();
+    last_local_goal_status_.clear();
   }
 
   void EGOReplanFSM::requestGlobalReference(GlobalRequest request)
   {
+    if (pending_global_goal_ && !pending_global_goal_->reroute)
+      reportGoal(pending_global_goal_->reported_goal, GoalStatus::CANCELED, "Replaced by a newer goal.");
+    reportGoal(request.reported_goal, GoalStatus::QUEUED,
+               request.reroute ? "Rebuilding the global route." : "Goal submitted. Waiting for global planning.");
     global_job_superseded_ = global_job_.valid();
     pending_global_goal_ = std::move(request);
     pollGlobalReference();
@@ -250,14 +284,15 @@ namespace ego_planner
           (pending_global_goal_ && !global_job_superseded_ && exec_state_ == EMERGENCY_STOP))
         return;
 
-      std::optional<GlobalTrajData> route;
+      GlobalResult result;
       try
       {
-        route = global_job_.get();
+        result = global_job_.get();
       }
       catch (const std::exception &error)
       {
-        RCLCPP_ERROR(node_->get_logger(), "Global planning worker failed: %s", error.what());
+        result.failure = std::string("planner worker failed: ") + error.what();
+        RCLCPP_ERROR(node_->get_logger(), "%s", result.failure.c_str());
       }
       if (px4_offboard_.poll())
         return;
@@ -269,12 +304,16 @@ namespace ego_planner
         if (request.reroute && !have_target_)
           return;
 
-        const char *reason = "no valid global B-spline produced; see global planner diagnostics";
-        if (route && planner_manager_->validateGlobalReference(*route, &reason))
-          activateGlobalReference(request, std::move(*route));
+        const char *reason = result.failure.empty() ? "no valid global B-spline produced" : result.failure.c_str();
+        if (result.route && planner_manager_->validateGlobalReference(*result.route, &reason))
+          activateGlobalReference(request, std::move(*result.route));
         else
+        {
+          reportGoal(request.reported_goal, request.reroute ? GoalStatus::LOCAL_RETRY : GoalStatus::REJECTED,
+                     std::string(request.reroute ? "Global reroute failed: " : "Global plan rejected: ") + reason);
           RCLCPP_WARN(node_->get_logger(), "Global goal (%.3f, %.3f, %.3f) rejected: %s",
                       request.goal.x(), request.goal.y(), request.goal.z(), reason);
+        }
       }
     }
 
@@ -286,11 +325,25 @@ namespace ego_planner
     {
       auto map = planner_manager_->grid_map_->planningSnapshot();
       auto swarm = planner_manager_->swarm_trajs_buf_;
+      if (use_astar_global_ && map->useFreeSpaceOnly())
+        reportGoal(request.reported_goal, GoalStatus::GLOBAL_SEARCH, "Searching known free space for a global A* route.");
       global_job_ = std::async(std::launch::async,
           [manager = planner_manager_.get(), map = std::move(map), swarm = std::move(swarm),
-           start = odom_pos_, velocity = odom_vel_, request, use_astar = use_astar_global_]() mutable {
-            return manager->buildGlobalReference(map, std::move(swarm), start, velocity,
-                                                 request.goal, request.exact, use_astar);
+           start = odom_pos_, velocity = odom_vel_, request, use_astar = use_astar_global_,
+           status_pub = goal_status_pub_]() mutable {
+            GlobalResult result;
+            result.route = manager->buildGlobalReference(map, std::move(swarm), start, velocity,
+                request.goal, request.exact, use_astar, result.failure, [&] {
+                  if (request.reported_goal)
+                  {
+                    GoalStatus update;
+                    update.goal = *request.reported_goal;
+                    update.stage = GoalStatus::GLOBAL_FIT;
+                    update.detail = "Fitting and validating the global B-spline.";
+                    status_pub->publish(update);
+                  }
+                });
+            return result;
           });
       global_job_superseded_ = false;
       RCLCPP_INFO(node_->get_logger(), "Waiting for a validated global B-spline for (%.3f, %.3f, %.3f)",
@@ -299,12 +352,21 @@ namespace ego_planner
     catch (const std::exception &error)
     {
       pending_global_goal_.reset();
+      reportGoal(request.reported_goal, request.reroute ? GoalStatus::LOCAL_RETRY : GoalStatus::REJECTED,
+                 std::string("Could not start global planning: ") + error.what());
       RCLCPP_ERROR(node_->get_logger(), "Global goal rejected: could not start planning worker: %s", error.what());
     }
   }
 
   void EGOReplanFSM::activateGlobalReference(const GlobalRequest &request, GlobalTrajData route)
   {
+    if (!request.reroute)
+    {
+      finishReportedGoal(GoalStatus::CANCELED, "Replaced by a newer goal.");
+      active_reported_goal_ = request.reported_goal;
+    }
+    reportLocalGoal(GoalStatus::GLOBAL_READY, "Global B-spline validated. Waiting for a safe local trajectory.");
+
     auto &reference = planner_manager_->global_data_;
     reference = std::move(route);
     exact_global_goal_ = request.exact;
@@ -374,8 +436,13 @@ namespace ego_planner
 
   void EGOReplanFSM::waypointCallback(const std::shared_ptr<const geometry_msgs::msg::PoseStamped> &msg, bool explicit_z)
   {
+    const auto reject = [&](const std::string &reason) {
+      if (explicit_z)
+        reportGoal(*msg, GoalStatus::REJECTED, reason);
+    };
     if (!have_odom_)
     {
+      reject("Waiting for valid drone odometry.");
       RCLCPP_WARN(node_->get_logger(), "Goal ignored: no odometry yet.");
       return;
     }
@@ -386,6 +453,7 @@ namespace ego_planner
 
     if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz))
     {
+      reject("The goal coordinates must be finite.");
       RCLCPP_WARN(node_->get_logger(), "Goal ignored: non-finite position.");
       return;
     }
@@ -404,6 +472,7 @@ namespace ego_planner
     // reboundReplan() rejects start/target closer than 0.2 m and would retry forever.
     if ((end_wp - odom_pos_).norm() < 0.25)
     {
+      reject("The goal is less than 0.25 m from the drone.");
       RCLCPP_WARN(node_->get_logger(), "Goal ignored: closer than 0.25 m to the UAV.");
       return;
     }
@@ -419,13 +488,15 @@ namespace ego_planner
       std::string reason, frontier_status;
       if (previewGoal(*msg, 0.0, reason, frontier_status).poses.empty())
       {
+        reject(reason);
         RCLCPP_WARN(node_->get_logger(), "3D goal rejected: %s", reason.c_str());
         return;
       }
     }
     px4_offboard_.poll();
     init_pt_ = odom_pos_;
-    planNextWaypoint(end_wp, true, exact);
+    requestGlobalReference({end_wp, true, exact, false,
+                            explicit_z ? std::optional(*msg) : std::nullopt});
   }
 
   void EGOReplanFSM::odometryCallback(const std::shared_ptr<const nav_msgs::msg::Odometry> &msg)
@@ -620,6 +691,11 @@ namespace ego_planner
   void EGOReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call)
   {
 
+    if (new_state == EMERGENCY_STOP && exec_state_ != EMERGENCY_STOP)
+      reportLocalGoal(GoalStatus::SAFETY_STOP, pos_call == "INVALID_TRAJECTORY" ?
+          "Emergency stop triggered by an invalid local trajectory." :
+          "Emergency stop triggered by the local safety check.");
+
     if (new_state == exec_state_)
       continously_called_times_++;
     else
@@ -648,6 +724,9 @@ namespace ego_planner
     if (have_target_)
       RCLCPP_WARN(node_->get_logger(), "Canceling active goal (%.3f, %.3f, %.3f) after Offboard loss",
                   end_pt_.x(), end_pt_.y(), end_pt_.z());
+    if (pending_global_goal_ && !pending_global_goal_->reroute)
+      reportGoal(pending_global_goal_->reported_goal, GoalStatus::CANCELED, "PX4 Offboard mode lost.");
+    finishReportedGoal(GoalStatus::CANCELED, "PX4 Offboard mode lost.");
     have_target_ = false;
     have_new_target_ = false;
     have_trigger_ = false;
@@ -715,6 +794,7 @@ namespace ego_planner
           else if (have_target_)
           {
             RCLCPP_ERROR(node_->get_logger(), "Failed to generate the first trajectory!!!");
+            reportLocalGoal(GoalStatus::LOCAL_RETRY, planner_manager_->localPlanningFailure());
             changeFSMExecState(SEQUENTIAL_START, "FSM");
           }
         }
@@ -739,10 +819,12 @@ namespace ego_planner
       }
       else if (have_target_)
       {
+        reportLocalGoal(GoalStatus::LOCAL_RETRY, planner_manager_->localPlanningFailure());
         if (continously_called_times_ > 200)
         {
           RCLCPP_ERROR(node_->get_logger(), "Planning keeps failing, dropping the goal. Send a new goal.");
           have_target_ = false;
+          finishReportedGoal(GoalStatus::REJECTED, "Local planning exhausted its retries.");
           changeFSMExecState(WAIT_TARGET, "GIVEUP");
         }
         else
@@ -763,6 +845,7 @@ namespace ego_planner
       }
       else if (have_target_)
       {
+        reportLocalGoal(GoalStatus::LOCAL_RETRY, planner_manager_->localPlanningFailure());
         static rclcpp::Time last_route_time(0, 0, RCL_SYSTEM_TIME);
         const rclcpp::Time now_t = rclcpp::Clock().now();
         if (!pending_global_goal_ && use_astar_global_ &&
@@ -771,13 +854,14 @@ namespace ego_planner
             (now_t - last_route_time).seconds() > 1.0)
         {
           last_route_time = now_t;
-          requestGlobalReference({end_pt_, false, exact_global_goal_, true});
+          requestGlobalReference({end_pt_, false, exact_global_goal_, true, active_reported_goal_});
         }
 
         if (!pending_global_goal_ && continously_called_times_ > 200)   // give up instead of retrying forever
         {
           RCLCPP_ERROR(node_->get_logger(), "Replan keeps failing, dropping the goal. Send a new goal.");
           have_target_ = false;
+          finishReportedGoal(GoalStatus::REJECTED, "Local planning exhausted its retries.");
           changeFSMExecState(WAIT_TARGET, "GIVEUP");
         }
         else
@@ -809,7 +893,7 @@ namespace ego_planner
         if (globalPathBlocked())
         {
           RCLCPP_WARN(node_->get_logger(), "Global path blocked, re-routing");
-          requestGlobalReference({end_pt_, false, exact_global_goal_, true});
+          requestGlobalReference({end_pt_, false, exact_global_goal_, true, active_reported_goal_});
         }
       }
       /* determine if need to replan */
@@ -832,6 +916,8 @@ namespace ego_planner
       {
         if (t_cur > info->duration_ - 1e-2)
         {
+          if (target_type_ != TARGET_TYPE::PRESET_TARGET)
+            finishReportedGoal(GoalStatus::REACHED, "Final local trajectory completed.");
           have_target_ = false;
           have_trigger_ = false;
 
@@ -1101,6 +1187,10 @@ namespace ego_planner
         return false;
       }
     }
+
+    if (plan_and_refine_success)
+      reportLocalGoal(GoalStatus::TRAJECTORY_READY, px4_offboard_.ready() ?
+          "Safe local trajectory published for execution." : "Safe local trajectory ready. Waiting for PX4 Offboard mode.");
 
     return plan_and_refine_success;
   }

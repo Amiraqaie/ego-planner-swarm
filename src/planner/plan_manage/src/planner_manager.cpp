@@ -149,8 +149,10 @@ namespace ego_planner
     static int count = 0;
     printf("\033[47;30m\n[drone %d replan %d]==============================================\033[0m\n", pp_.drone_id, count++);
 
+    local_planning_failure_ = "Could not build a usable initial local trajectory.";
     if ((start_pt - local_target_pt).norm() < 0.2)
     {
+      local_planning_failure_ = "Local target is within 0.20 m of the planning start.";
       cout << "Close to goal" << endl;
       continous_failures_count_++;
       return false;
@@ -416,11 +418,21 @@ namespace ego_planner
       cout << "plan_success=" << flag_step_1_success << endl;
       if (!flag_step_1_success)
       {
+        const bool guide_failed = bspline_optimizer_->replanDiagnostics().local_failures > 0;
+        const std::string failure = guide_failed ?
+            "Local rebound retry: could not find a compatible collision guide." :
+            std::string("Local rebound retry: ") + bspline_optimizer_->reboundFailureReason();
         if (retryWithoutTracking())
           continue;
         if (route_seed)
-          return reboundReplan(start_pt, start_vel, start_acc, local_target_pt, local_target_vel,
-                               true, flag_randomPolyTraj, false);
+        {
+          const bool success = reboundReplan(start_pt, start_vel, start_acc, local_target_pt,
+                                               local_target_vel, true, flag_randomPolyTraj, false);
+          if (!success && guide_failed)
+            local_planning_failure_ = failure;
+          return success;
+        }
+        local_planning_failure_ = failure;
         continous_failures_count_++;
         return false;
       }
@@ -449,6 +461,7 @@ namespace ego_planner
 
         if (!flag_step_2_success)
         {
+          local_planning_failure_ = "Local feasibility refinement failed.";
           if (retryWithoutTracking())
             continue;
           if (route_seed)
@@ -495,6 +508,7 @@ namespace ego_planner
         duration, displacement.norm(), diagnostics.local_attempts, diagnostics.reuse_successes);
     bspline_optimizer_->logCostBreakdown("local", pos, (t_init + t_opt + t_refine).seconds() * 1000.0, rebound_collision);
     // save planned results
+    local_planning_failure_.clear();
     updateTrajInfo(pos, rclcpp::Clock().now());
 
     static double sum_time = 0;
@@ -673,7 +687,7 @@ namespace ego_planner
   }
 
   bool EGOPlannerManager::optimizeGlobalSpline(GridMap &map, GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
-                                               const vector<Eigen::Vector3d> &derivatives)
+                                               const vector<Eigen::Vector3d> &derivatives, std::string &failure)
   {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
@@ -681,6 +695,7 @@ namespace ego_planner
     const auto deadline = start + std::chrono::milliseconds(global_spline_budget_ms_);
     const auto logger = rclcpp::get_logger("ego_planner.global_spline");
     const auto reject = [&](const char *reason) {
+      failure = reason;
       RCLCPP_WARN(logger, "Global spline rejected: %s (%.3f ms)",
                   reason, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
       return false;
@@ -787,7 +802,7 @@ namespace ego_planner
     const bool optimized = Clock::now() < deadline && global_optimizer_->BsplineOptimizeTrajRebound(q, dt);
     global_optimizer_->clearGuideReference();
     if (!optimized)
-      return reject(Clock::now() >= deadline ? "budget expired during rebound" : "rebound failed");
+      return reject(Clock::now() >= deadline ? "budget expired during rebound" : global_optimizer_->reboundFailureReason());
     const double rebound_collision = global_optimizer_->reboundCollisionCost();
 
     UniformBspline spline(q, 3, dt);
@@ -840,7 +855,7 @@ namespace ego_planner
   bool EGOPlannerManager::fitGlobalRoute(GridMap &map, GlobalTrajData &route,
                                         const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel,
                                        const vector<Eigen::Vector3d> &waypoints,
-                                       const vector<Eigen::Vector3d> &raw_route)
+                                       const vector<Eigen::Vector3d> &raw_route, std::string &failure)
   {
     if (waypoints.empty() || raw_route.size() < 2)
       return false;
@@ -1013,13 +1028,14 @@ namespace ego_planner
     route.progress_position_ = start_pos;
     const auto &seed = simplified_clear ? route.simplified_route_ : route.raw_route_;
     return optimizeGlobalSpline(map, route, seed,
-        {start_vel, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()});
+        {start_vel, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()}, failure);
   }
 
   std::optional<GlobalTrajData> EGOPlannerManager::buildGlobalReference(
       const GridMap::Ptr &map, SwarmTrajData swarm,
       const Eigen::Vector3d &start, const Eigen::Vector3d &velocity,
-      const Eigen::Vector3d &goal, bool exact, bool use_astar)
+      const Eigen::Vector3d &goal, bool exact, bool use_astar, std::string &failure,
+      const std::function<void()> &on_fit)
   {
     GlobalTrajData route;
     auto &optimizer = *global_optimizer_;
@@ -1036,12 +1052,14 @@ namespace ego_planner
       if (path.size() >= 2 && (reached || (!exact && (path.back() - start).norm() >= 0.5)))
       {
         const vector<Eigen::Vector3d> waypoints(path.begin() + 1, path.end());
-        fitted = fitGlobalRoute(*map, route, start, velocity, waypoints, raw);
+        failure = "A* route could not be prepared for spline fitting";
+        on_fit();
+        fitted = fitGlobalRoute(*map, route, start, velocity, waypoints, raw, failure);
       }
       else
       {
-        RCLCPP_WARN(rclcpp::get_logger("ego_planner.global_spline"),
-                    "No usable connected A* route for the requested goal");
+        failure = "no connected A* route through known free space";
+        RCLCPP_WARN(rclcpp::get_logger("ego_planner.global_spline"), "%s", failure.c_str());
       }
     }
     else
@@ -1050,8 +1068,9 @@ namespace ego_planner
       const double distance = (goal - start).norm();
       route.resetReference(distance / pp_.max_vel_, rclcpp::Clock().now());
       route.progress_position_ = start;
+      on_fit();
       fitted = optimizeGlobalSpline(*map, route, {start, goal},
-          {velocity, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()});
+          {velocity, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()}, failure);
     }
 
     optimizer.clearGuideReference();

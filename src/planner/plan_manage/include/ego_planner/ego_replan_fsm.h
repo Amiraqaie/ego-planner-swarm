@@ -1,6 +1,7 @@
 #ifndef _REBO_REPLAN_FSM_H_
 #define _REBO_REPLAN_FSM_H_
 
+#include "ego_planner_interfaces/msg/goal_status.hpp"
 #include <optional>
 #include "ego_planner/px4_offboard.h"
 #include <Eigen/Eigen>
@@ -99,9 +100,23 @@ namespace ego_planner
       bool restart;
       bool exact;
       bool reroute;
+      std::optional<geometry_msgs::msg::PoseStamped> reported_goal;
     };
     std::optional<GlobalRequest> pending_global_goal_;
-    std::future<std::optional<GlobalTrajData>> global_job_;
+    struct GlobalResult
+    {
+      std::optional<GlobalTrajData> route;
+      std::string failure;
+    };
+    using GoalStatus = ego_planner_interfaces::msg::GoalStatus;
+    std::future<GlobalResult> global_job_;
+    rclcpp::Publisher<GoalStatus>::SharedPtr goal_status_pub_;
+    std::optional<geometry_msgs::msg::PoseStamped> active_reported_goal_;
+    std::string last_local_goal_status_;
+    void reportGoal(const std::optional<geometry_msgs::msg::PoseStamped> &goal,
+                    uint8_t stage, const std::string &detail);
+    void reportLocalGoal(uint8_t stage, const std::string &detail);
+    void finishReportedGoal(uint8_t stage, const std::string &detail);
     bool global_job_superseded_ = false;
 
     void cancelOffboardGoal();

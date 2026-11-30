@@ -8,6 +8,7 @@ find_package(rosidl_default_generators REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/PreviewGoal.srv"
+  "msg/GoalStatus.msg"
   DEPENDENCIES geometry_msgs nav_msgs
 )
 

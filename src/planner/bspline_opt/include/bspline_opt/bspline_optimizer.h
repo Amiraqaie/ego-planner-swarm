@@ -137,6 +137,7 @@ namespace ego_planner
     void logCostBreakdown(const char *label, UniformBspline &spline, double elapsed_ms,
                           double rebound_collision);
     void beginReplan(const GlobalTrajData &reference, double interval);
+    const char *reboundFailureReason() const { return rebound_failure_reason_; }
     const ReplanDiagnostics &replanDiagnostics() const { return diagnostics_; }
     bool trajectoryInCollision(UniformBspline &trajectory);
 
@@ -154,6 +155,7 @@ namespace ego_planner
     double getCollisionCheckFraction() const { return collision_check_fraction_; }
 
   private:
+    const char *rebound_failure_reason_ = "rebound could not produce a safe trajectory";
     bool expired() const { return std::chrono::steady_clock::now() >= deadline_; }
     bool fixed_end_ = false;
     std::chrono::steady_clock::time_point deadline_ = std::chrono::steady_clock::time_point::max();

@@ -1,6 +1,8 @@
 #ifndef _PLANNER_MANAGER_H_
 #define _PLANNER_MANAGER_H_
 
+#include <functional>
+#include <string>
 #include <stdlib.h>
 
 #include <bspline_opt/bspline_optimizer.h>
@@ -35,7 +37,9 @@ namespace ego_planner
     std::optional<GlobalTrajData> buildGlobalReference(
         const GridMap::Ptr &map, SwarmTrajData swarm,
         const Eigen::Vector3d &start, const Eigen::Vector3d &velocity,
-        const Eigen::Vector3d &goal, bool exact, bool use_astar);
+        const Eigen::Vector3d &goal, bool exact, bool use_astar, std::string &failure,
+        const std::function<void()> &on_fit);
+    const std::string &localPlanningFailure() const { return local_planning_failure_; }
     bool validateGlobalReference(GlobalTrajData &route, const char **reason);
 
     bool adaptiveGlobalSplineEnabled() const { return global_spline_adaptive_enabled_; }
@@ -75,17 +79,19 @@ namespace ego_planner
     int global_spline_retime_retries_ = 2;
     int global_spline_budget_ms_ = 15;
 
+    std::string local_planning_failure_;
+
     int continous_failures_count_{0};
 
     bool sampleTrackingReference(std::vector<Eigen::Vector3d> &points);
     bool validateGlobalSpline(GridMap &map, UniformBspline &spline, double begin, double end,
                               std::chrono::steady_clock::time_point deadline, const char **reason = nullptr);
     bool optimizeGlobalSpline(GridMap &map, GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
-                              const vector<Eigen::Vector3d> &derivatives);
+                              const vector<Eigen::Vector3d> &derivatives, std::string &failure);
     bool fitGlobalRoute(GridMap &map, GlobalTrajData &route,
                         const Eigen::Vector3d &start, const Eigen::Vector3d &velocity,
                         const vector<Eigen::Vector3d> &waypoints,
-                        const vector<Eigen::Vector3d> &raw_route);
+                        const vector<Eigen::Vector3d> &raw_route, std::string &failure);
     bool sampleGridRoute(const Eigen::Vector3d &start, const Eigen::Vector3d &end,
                          vector<Eigen::Vector3d> &samples);
 
