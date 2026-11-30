@@ -232,9 +232,7 @@ namespace ego_planner
     EGOReplanFSM(/* args */)
     {
     }
-    ~EGOReplanFSM()
-    {
-    }
+    ~EGOReplanFSM();
 
     void init(rclcpp::Node::SharedPtr &node);
 

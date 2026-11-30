@@ -443,7 +443,8 @@ namespace ego_planner
       update.detail = detail;
       std::lock_guard<std::mutex> lock(goal_feedback_mutex_);
       const bool same_goal = current_goal_feedback_ && current_goal_feedback_->goal == *goal;
-      if (same_goal && stage != GoalStatus::QUEUED && current_goal_feedback_->stage >= GoalStatus::REACHED)
+      if (current_goal_feedback_ && stage != GoalStatus::QUEUED &&
+          (same_goal ? current_goal_feedback_->stage >= GoalStatus::REACHED : stage < GoalStatus::REACHED))
         return;
       if (same_goal || stage == GoalStatus::QUEUED)
       {
@@ -1113,6 +1114,8 @@ namespace ego_planner
 
       auto &start = planner_manager_->local_data_.start_time_;
       start = px4_offboard_.executionStart(start);
+      if (last_local_goal_status_ == "Safe local trajectory ready. Waiting for PX4 Offboard mode.")
+        reportLocalGoal(GoalStatus::TRAJECTORY_READY, "PX4 Offboard is ready. The flight segment is active.");
       if (pending_swarm_publish_)
       {
         publishSwarmTrajs(*pending_swarm_publish_);
