@@ -687,16 +687,16 @@ namespace ego_planner
   }
 
   bool EGOPlannerManager::optimizeGlobalSpline(GridMap &map, GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
-                                               const vector<Eigen::Vector3d> &derivatives, std::string &failure)
+                                               const vector<Eigen::Vector3d> &derivatives, bool dense_seed,
+                                               std::chrono::steady_clock::time_point deadline, std::string &failure)
   {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     const bool adaptive = global_spline_adaptive_enabled_;
-    const auto deadline = start + std::chrono::milliseconds(global_spline_budget_ms_);
     const auto logger = rclcpp::get_logger("ego_planner.global_spline");
     const auto reject = [&](const char *reason) {
       failure = reason;
-      RCLCPP_WARN(logger, "Global spline rejected: %s (%.3f ms)",
+      RCLCPP_WARN(logger, "Global spline candidate rejected: %s (%.3f ms)",
                   reason, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
       return false;
     };
@@ -707,7 +707,8 @@ namespace ego_planner
         return reject("budget expired while measuring route");
       arc.push_back(arc.back() + (points[i] - points[i - 1]).norm());
     }
-    const double spacing = adaptive ? global_spline_sample_spacing_ : pp_.ctrl_pt_dist;
+    const double nominal_spacing = adaptive ? global_spline_sample_spacing_ : pp_.ctrl_pt_dist;
+    const double spacing = dense_seed ? 0.5 * nominal_spacing : nominal_spacing;
     const double count = std::ceil(arc.back() / spacing) + 1.0;
     if (!std::isfinite(count) || arc.back() <= 0.0 || spacing <= 0.0 || pp_.max_vel_ <= 0.0)
       return reject("invalid route length or sampling parameters");
@@ -721,7 +722,9 @@ namespace ego_planner
     const int samples = static_cast<int>(std::clamp(count, 7.0, static_cast<double>(cap)));
     vector<double> sample_arc = arc;
     vector<double> density_arc = arc;
-    const bool weighted = adaptive && global_spline_turn_weight_ > 0.0;
+    const double turn_weight = dense_seed ? std::max(1.0, global_spline_turn_weight_) :
+                                           global_spline_turn_weight_;
+    const bool weighted = adaptive && turn_weight > 0.0;
     if (weighted)
     {
       // Add density only within two nominal spacings of each bend. Preserve
@@ -735,7 +738,10 @@ namespace ego_planner
         {
           const double cosine = (points[i] - points[i - 1]).dot(points[i + 1] - points[i]) /
               (incoming * outgoing);
-          turns[i] = global_spline_turn_weight_ * std::sqrt(0.5 * (1.0 - std::clamp(cosine, -1.0, 1.0)));
+          const double clearance = map.cappedObstacleClearance(points[i]);
+          const double proximity = dense_seed && std::isfinite(clearance) && clearance < 2.0 * nominal_spacing
+              ? 2.0 : 1.0;
+          turns[i] = proximity * turn_weight * std::sqrt(0.5 * (1.0 - std::clamp(cosine, -1.0, 1.0)));
         }
       }
       sample_arc.assign(1, 0.0);
@@ -783,8 +789,8 @@ namespace ego_planner
       sampled.push_back(points[edge - 1] + u * (points[edge] - points[edge - 1]));
     }
     sampled.push_back(points.back());
-    RCLCPP_INFO(logger, "Global spline seed: route=%.3fm samples=%d requested=%.0f cap=%d adaptive=%d",
-                arc.back(), samples, count, cap, adaptive);
+    RCLCPP_INFO(logger, "Global spline seed: route=%.3fm samples=%d requested=%.0f cap=%d adaptive=%d dense=%d",
+                arc.back(), samples, count, cap, adaptive, dense_seed);
     if (Clock::now() >= deadline)
       return reject("budget expired before parameterization");
     double dt = 1.5 * arc.back() / ((samples - 1) * pp_.max_vel_);
@@ -808,39 +814,29 @@ namespace ego_planner
     UniformBspline spline(q, 3, dt);
     spline.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
     double ratio;
-    if (!spline.checkFeasibility(ratio, false))
+    int retimes = 0;
+    const int max_retimes = 1 + (adaptive ? global_spline_retime_retries_ : 0);
+    while (!spline.checkFeasibility(ratio, false))
     {
-      auto boundary = derivatives;
       if (Clock::now() >= deadline)
-        return reject("budget expired before feasibility refinement");
-      if (!refineTrajAlgo(spline, boundary, ratio, dt, q, global_optimizer_.get()))
-        return reject(Clock::now() >= deadline ? "budget expired during feasibility refinement" :
-                                                "feasibility refinement collided or failed");
+        return reject("budget expired while retiming the global spline");
+      if (!std::isfinite(ratio) || ratio <= 1.0)
+        return reject("invalid velocity or acceleration ratio for global retiming");
+      if (retimes == max_retimes)
+        return reject("velocity or acceleration limit still exceeded after global retiming");
+
+      const double scale = 1.02 * ratio;
+      dt *= scale;
+      // Uniform time stretching preserves the spatial curve. Only the boundary
+      // control points can change to retain a nonzero measured start derivative.
+      if (!derivatives[0].isZero(0.0) || !derivatives[2].isZero(0.0))
+        fixBoundary(q, dt, points.front(), derivatives[0], derivatives[2], false);
+      if (!derivatives[1].isZero(0.0) || !derivatives[3].isZero(0.0))
+        fixBoundary(q, dt, points.back(), derivatives[1], derivatives[3], true);
       spline = UniformBspline(q, 3, dt);
       spline.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
-      const int retries = adaptive ? global_spline_retime_retries_ : 0;
-      int retry = 0;
-      while (!spline.checkFeasibility(ratio, false))
-      {
-        const double velocity = spline.getDerivative().getControlPoint().cwiseAbs().maxCoeff();
-        const double acceleration = spline.getDerivative().getDerivative().getControlPoint().cwiseAbs().maxCoeff();
-        RCLCPP_INFO(logger, "Global feasibility retry %d/%d: peak_v=%.4f limit_v=%.4f peak_a=%.4f limit_a=%.4f",
-                    retry, retries, velocity, pp_.max_vel_, acceleration, pp_.max_acc_);
-        if (retry == retries)
-          return reject("velocity or acceleration limit still exceeded after refinement");
-        if (Clock::now() >= deadline)
-          return reject("budget expired before global retiming retry");
-        const double scale = 1.02 * std::max({1.0, velocity / pp_.max_vel_,
-                                             std::sqrt(acceleration / pp_.max_acc_)});
-        if (!std::isfinite(scale))
-          return reject("invalid velocity or acceleration during global retiming");
-        dt *= scale;
-        fixBoundary(q, dt, points.front(), derivatives[0], derivatives[2], false);
-        fixBoundary(q, dt, points.back(), derivatives[1], derivatives[3], true);
-        spline = UniformBspline(q, 3, dt);
-        spline.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
-        ++retry;
-      }
+      RCLCPP_INFO(logger, "Global retiming %d/%d: scale=%.3f duration=%.3fs",
+                  ++retimes, max_retimes, scale, spline.getTimeSum());
     }
 
     const char *reason = nullptr;
@@ -850,6 +846,135 @@ namespace ego_planner
     global_optimizer_->logCostBreakdown("global", spline,
         std::chrono::duration<double, std::milli>(Clock::now() - start).count(), rebound_collision);
     return true;
+  }
+
+  bool EGOPlannerManager::fitSegmentSpline(GridMap &map, GlobalTrajData &route,
+                                           const vector<Eigen::Vector3d> &points,
+                                           const vector<double> &point_times,
+                                           std::chrono::steady_clock::time_point deadline, std::string &failure)
+  {
+    const double step = std::max(map.getResolution(), global_spline_sample_spacing_);
+    const double dt = 1.02 * std::max(step / pp_.max_vel_, std::sqrt(step / pp_.max_acc_));
+    if (points.size() < 2 || point_times.size() != points.size() ||
+        !std::isfinite(dt) || dt <= 0.0 || pp_.max_vel_ <= 0.0 || pp_.max_acc_ <= 0.0)
+    {
+      failure = "invalid route or dynamic limits for the conservative global spline";
+      return false;
+    }
+
+    vector<Eigen::Vector3d> controls(3, points.front());
+    vector<double> waypoint_times{0.0};
+    for (size_t i = 1; i < points.size(); ++i)
+    {
+      const Eigen::Vector3d delta = points[i] - points[i - 1];
+      const double subdivisions = std::max(1.0, std::ceil(delta.norm() / step));
+      if (!delta.allFinite() || !std::isfinite(subdivisions) ||
+          subdivisions > std::numeric_limits<int>::max() ||
+          !(point_times[i] > point_times[i - 1]))
+      {
+        failure = "invalid segment length for the conservative global spline";
+        return false;
+      }
+
+      const int pieces = static_cast<int>(subdivisions);
+      for (int j = 1; j < pieces; ++j)
+      {
+        if ((j & 63) == 0 && std::chrono::steady_clock::now() >= deadline)
+        {
+          failure = "budget expired while building the conservative global spline";
+          return false;
+        }
+        controls.push_back(points[i - 1] + (static_cast<double>(j) / pieces) * delta);
+      }
+      // Each cubic span lies on one A* edge. Three equal control points
+      // give zero velocity and acceleration where two edges meet.
+      controls.insert(controls.end(), 3, points[i]);
+      waypoint_times.push_back((controls.size() - 3) * dt);
+      if (std::chrono::steady_clock::now() >= deadline)
+      {
+        failure = "budget expired while building the conservative global spline";
+        return false;
+      }
+    }
+    Eigen::MatrixXd q(3, controls.size());
+    for (size_t i = 0; i < controls.size(); ++i)
+      q.col(i) = controls[i];
+
+    UniformBspline spline(q, 3, dt);
+    spline.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+    double ratio;
+    if (!spline.checkFeasibility(ratio, false))
+    {
+      failure = "conservative global spline exceeded a dynamic limit";
+      return false;
+    }
+
+    const char *reason = nullptr;
+    const double duration = spline.getTimeSum();
+    if (!validateGlobalSpline(map, spline, 0.0, duration, deadline, &reason))
+    {
+      failure = std::string("conservative global spline: ") + (reason ? reason : "failed validation");
+      return false;
+    }
+
+    // Retain the raw A* guide's correspondence with the fallback bends.
+    // Copy the chosen guide times before rewriting either vector.
+    const auto original_times = point_times;
+    for (auto *times : {&route.raw_times_, &route.simplified_times_})
+    {
+      size_t edge = 1;
+      for (double &stamp : *times)
+      {
+        while (edge + 1 < original_times.size() && original_times[edge] < stamp)
+          ++edge;
+        const double fraction = (stamp - original_times[edge - 1]) /
+                                (original_times[edge] - original_times[edge - 1]);
+        stamp = waypoint_times[edge - 1] + std::clamp(fraction, 0.0, 1.0) *
+                (waypoint_times[edge] - waypoint_times[edge - 1]);
+      }
+    }
+    route.global_duration_ = duration;
+    route.setGlobalSpline(spline);
+    RCLCPP_INFO(rclcpp::get_logger("ego_planner.global_spline"),
+                "Conservative global B-spline accepted: edges=%zu controls=%zu duration=%.3fs",
+                points.size() - 1, controls.size(), duration);
+    return true;
+  }
+
+  bool EGOPlannerManager::fitGlobalSeeds(GridMap &map, GlobalTrajData &route,
+                                         const vector<Eigen::Vector3d> &seed, const vector<double> &seed_times,
+                                         const vector<Eigen::Vector3d> &derivatives, std::string &failure)
+  {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const auto budget = std::chrono::milliseconds(global_spline_budget_ms_);
+    const auto deadline = start + budget;
+    const auto fallback_reserve = std::min(std::chrono::milliseconds(50), budget / 5);
+    const auto &raw = route.hasGridRoute() ? route.raw_route_ : seed;
+    const bool different_seed = &raw != &seed;
+    const bool retry = global_spline_adaptive_enabled_;
+    const auto optimization_deadline = deadline - fallback_reserve;
+    const auto first_deadline = retry ? std::min(optimization_deadline, start + budget / 2) :
+                                        optimization_deadline;
+    if (optimizeGlobalSpline(map, route, seed, derivatives, false, first_deadline, failure))
+      return true;
+
+    if (retry && Clock::now() < optimization_deadline &&
+        optimizeGlobalSpline(map, route, raw, derivatives, true, optimization_deadline, failure))
+      return true;
+
+    const std::string optimization_failure = failure;
+    if (Clock::now() < deadline &&
+        (fitSegmentSpline(map, route, seed, seed_times, deadline, failure) ||
+         (different_seed && Clock::now() < deadline &&
+          fitSegmentSpline(map, route, raw, route.raw_times_, deadline, failure))))
+      return true;
+
+    if (Clock::now() >= deadline)
+      failure = "global spline budget expired before a fallback passed validation";
+    if (failure != optimization_failure)
+      failure = optimization_failure + "; " + failure;
+    return false;
   }
 
   bool EGOPlannerManager::fitGlobalRoute(GridMap &map, GlobalTrajData &route,
@@ -989,7 +1114,8 @@ namespace ego_planner
       vector<Eigen::Vector3d> checked{raw_route.front()};
       vector<double> checked_times{0.0};
       size_t first = 0;
-      for (size_t wp = 1; wp < points.size(); ++wp)
+      bool shortcut_valid = true;
+      for (size_t wp = 1; wp < points.size() && shortcut_valid; ++wp)
       {
         size_t last = first + 1;
         while (last < raw_route.size() && (raw_route[last] - points[wp]).squaredNorm() >= 1e-12)
@@ -1002,13 +1128,16 @@ namespace ego_planner
           while (next > first && !segment_clear(raw_route[first], raw_route[next]))
             --next;
           if (next == first)
-            return false;
+          {
+            shortcut_valid = false;
+            break;
+          }
           checked.push_back(raw_route[next]);
           checked_times.push_back(raw_times[next]);
           first = next;
         }
       }
-      simplified_clear = checked.size() < raw_route.size();
+      simplified_clear = shortcut_valid && checked.size() < raw_route.size();
       if (simplified_clear)
       {
         points = std::move(checked);
@@ -1027,7 +1156,8 @@ namespace ego_planner
     }
     route.progress_position_ = start_pos;
     const auto &seed = simplified_clear ? route.simplified_route_ : route.raw_route_;
-    return optimizeGlobalSpline(map, route, seed,
+    const auto &seed_times = simplified_clear ? route.simplified_times_ : route.raw_times_;
+    return fitGlobalSeeds(map, route, seed, seed_times,
         {start_vel, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()}, failure);
   }
 
@@ -1069,7 +1199,7 @@ namespace ego_planner
       route.resetReference(distance / pp_.max_vel_, rclcpp::Clock().now());
       route.progress_position_ = start;
       on_fit();
-      fitted = optimizeGlobalSpline(*map, route, {start, goal},
+      fitted = fitGlobalSeeds(*map, route, {start, goal}, {0.0, route.global_duration_},
           {velocity, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()}, failure);
     }
 
@@ -1095,7 +1225,7 @@ namespace ego_planner
                                 route.global_duration_, deadline, reason);
   }
 
-  bool EGOPlannerManager::refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points, BsplineOptimizer *optimizer)
+  bool EGOPlannerManager::refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points)
   {
     double t_inc;
 
@@ -1104,17 +1234,7 @@ namespace ego_planner
     // std::cout << "ratio: " << ratio << std::endl;
     reparamBspline(traj, start_end_derivative, ratio, ctrl_pts, ts, t_inc);
 
-    if (optimizer)
-    {
-      fixBoundary(ctrl_pts, ts, traj.evaluateDeBoorT(0.0),
-                  start_end_derivative[0], start_end_derivative[2], false);
-      fixBoundary(ctrl_pts, ts, traj.evaluateDeBoorT(traj.getTimeSum()),
-                  start_end_derivative[1], start_end_derivative[3], true);
-    }
-    else
-    {
-      optimizer = bspline_optimizer_.get();
-    }
+    auto *optimizer = bspline_optimizer_.get();
     traj = UniformBspline(ctrl_pts, 3, ts);
 
     double t_step = traj.getTimeSum() / (ctrl_pts.cols() - 3);

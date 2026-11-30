@@ -87,7 +87,14 @@ namespace ego_planner
     bool validateGlobalSpline(GridMap &map, UniformBspline &spline, double begin, double end,
                               std::chrono::steady_clock::time_point deadline, const char **reason = nullptr);
     bool optimizeGlobalSpline(GridMap &map, GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
-                              const vector<Eigen::Vector3d> &derivatives, std::string &failure);
+                              const vector<Eigen::Vector3d> &derivatives, bool dense_seed,
+                              std::chrono::steady_clock::time_point deadline, std::string &failure);
+    bool fitGlobalSeeds(GridMap &map, GlobalTrajData &route, const vector<Eigen::Vector3d> &seed,
+                        const vector<double> &seed_times, const vector<Eigen::Vector3d> &derivatives,
+                        std::string &failure);
+    bool fitSegmentSpline(GridMap &map, GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
+                          const vector<double> &point_times, std::chrono::steady_clock::time_point deadline,
+                          std::string &failure);
     bool fitGlobalRoute(GridMap &map, GlobalTrajData &route,
                         const Eigen::Vector3d &start, const Eigen::Vector3d &velocity,
                         const vector<Eigen::Vector3d> &waypoints,
@@ -100,8 +107,7 @@ namespace ego_planner
     void reparamBspline(UniformBspline &bspline, vector<Eigen::Vector3d> &start_end_derivative, double ratio, Eigen::MatrixXd &ctrl_pts, double &dt,
                         double &time_inc);
 
-    bool refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points,
-                        BsplineOptimizer *optimizer = nullptr);
+    bool refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points);
 
     // !SECTION stable
 
