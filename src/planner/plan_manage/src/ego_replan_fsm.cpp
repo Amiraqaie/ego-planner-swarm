@@ -135,22 +135,32 @@ namespace ego_planner
             frontier_centers_ = std::move(msg);
             frontier_received_ = std::chrono::steady_clock::now();
           });
+      goal_input_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+      goal_heartbeat_timer_ = node_->create_wall_timer(std::chrono::seconds(3),
+          std::bind(&EGOReplanFSM::publishGoalHeartbeat, this), goal_input_group_);
       goal_preview_service_ = node_->create_service<nav_msgs::srv::GetPlan>(
           "/ego/preview_goal",
-          [this](const std::shared_ptr<nav_msgs::srv::GetPlan::Request> request,
-                 std::shared_ptr<nav_msgs::srv::GetPlan::Response> response)
+          [this](rclcpp::Service<nav_msgs::srv::GetPlan>::SharedPtr service,
+                 std::shared_ptr<rmw_request_id_t> id,
+                 nav_msgs::srv::GetPlan::Request::SharedPtr request)
           {
-            std::string reason, frontier_status;
-            response->plan = previewGoal(request->goal, request->tolerance, reason, frontier_status);
-          });
+            enqueuePreview({request->goal, request->tolerance, false,
+                [service, id](PreviewResponse result) {
+                  nav_msgs::srv::GetPlan::Response response;
+                  response.plan = std::move(result.plan);
+                  service->send_response(*id, response);
+                }});
+          }, rmw_qos_profile_services_default, goal_input_group_);
       goal_check_service_ = node_->create_service<ego_planner_interfaces::srv::PreviewGoal>(
           "/ego/check_goal",
-          [this](const std::shared_ptr<ego_planner_interfaces::srv::PreviewGoal::Request> request,
-                 std::shared_ptr<ego_planner_interfaces::srv::PreviewGoal::Response> response)
+          [this](rclcpp::Service<ego_planner_interfaces::srv::PreviewGoal>::SharedPtr service,
+                 std::shared_ptr<rmw_request_id_t> id,
+                 ego_planner_interfaces::srv::PreviewGoal::Request::SharedPtr request)
           {
-            response->plan = previewGoal(request->goal, request->tolerance,
-                                         response->rejection_reason, response->frontier_status, &response->suggestion_type);
-          });
+            enqueuePreview({request->goal, request->tolerance, true,
+                [service, id](PreviewResponse response) { service->send_response(*id, response); }});
+          }, rmw_qos_profile_services_default, goal_input_group_);
+      preview_thread_ = std::thread(&EGOReplanFSM::previewLoop, this);
       waypoint_sub_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
           goal_topic,        // was "/move_base_simple/goal"
           1,
@@ -158,18 +168,11 @@ namespace ego_planner
           {
             this->waypointCallback(msg, false);
           });
-      waypoint_3d_sub_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
-          goal_3d_topic, 1,
-          [this](const std::shared_ptr<const geometry_msgs::msg::PoseStamped> &msg)
-          {
-            if (msg->header.frame_id != "map")
-            {
-              reportGoal(*msg, GoalStatus::REJECTED, "The goal must be in the map frame.");
-              RCLCPP_WARN(node_->get_logger(), "3D goal ignored: expected the map frame.");
-              return;
-            }
-            this->waypointCallback(msg, true);
-          });
+      rclcpp::SubscriptionOptions goal_options;
+      goal_options.callback_group = goal_input_group_;
+      waypoint_3d_sub_ = node_->create_subscription<GoalPose>(
+          goal_3d_topic, 1, std::bind(&EGOReplanFSM::enqueueGoal, this, std::placeholders::_1),
+          goal_options);
     }
     else if (target_type_ == TARGET_TYPE::PRESET_TARGET)
     {
@@ -237,6 +240,198 @@ namespace ego_planner
     requestGlobalReference({next_wp, restart, exact, false, std::nullopt});
   }
 
+  EGOReplanFSM::~EGOReplanFSM()
+  {
+    {
+      std::lock_guard<std::mutex> lock(preview_mutex_);
+      preview_stopping_ = true;
+      if (preview_cancel_)
+        preview_cancel_->store(true);
+    }
+    preview_ready_.notify_one();
+    if (preview_thread_.joinable())
+      preview_thread_.join();
+    if (global_cancel_)
+      global_cancel_->store(true);
+    if (global_job_.valid())
+      global_job_.wait();
+  }
+
+  void EGOReplanFSM::enqueuePreview(PreviewWork work)
+  {
+    std::optional<PreviewWork> superseded;
+    {
+      std::lock_guard<std::mutex> lock(preview_mutex_);
+      if (preview_cancel_)
+        preview_cancel_->store(true);
+      superseded = std::exchange(pending_preview_, std::move(work));
+    }
+    preview_ready_.notify_one();
+    if (superseded)
+    {
+      PreviewResponse response;
+      response.rejection_reason = "This check was replaced by a newer goal.";
+      try
+      {
+        superseded->reply(std::move(response));
+      }
+      catch (const std::exception &error)
+      {
+        RCLCPP_WARN(node_->get_logger(), "Could not answer superseded goal preview: %s", error.what());
+      }
+    }
+  }
+
+  void EGOReplanFSM::previewLoop()
+  {
+    for (;;)
+    {
+      PreviewContext context;
+      std::shared_ptr<std::atomic_bool> cancel;
+      std::optional<PreviewWork> work;
+      {
+        std::unique_lock<std::mutex> lock(preview_mutex_);
+        preview_ready_.wait(lock, [this] { return preview_stopping_ || pending_preview_.has_value(); });
+        if (preview_stopping_)
+          return;
+        work = std::exchange(pending_preview_, std::nullopt);
+        cancel = preview_cancel_ = std::make_shared<std::atomic_bool>(false);
+        context = preview_context_;
+      }
+      PreviewResponse response;
+      try
+      {
+        if (context.map)
+          context.map->setSearchCancellation(cancel);
+        response.plan = previewGoal(context, work->goal, work->tolerance,
+            response.rejection_reason, response.frontier_status,
+            work->offer_alternative ? &response.suggestion_type : nullptr);
+      }
+      catch (const std::exception &error)
+      {
+        response.rejection_reason = "EGO could not check this goal. Try again.";
+        RCLCPP_WARN(node_->get_logger(), "Goal preview failed: %s", error.what());
+      }
+      if (context.map)
+        context.map->setSearchCancellation(nullptr);
+
+      bool stopping;
+      {
+        std::lock_guard<std::mutex> lock(preview_mutex_);
+        if (cancel->load())
+        {
+          response = PreviewResponse();
+          response.rejection_reason = "This check was replaced by a newer goal.";
+        }
+        preview_cancel_.reset();
+        stopping = preview_stopping_;
+      }
+      if (stopping)
+        return;
+      try
+      {
+        work->reply(std::move(response));
+      }
+      catch (const std::exception &error)
+      {
+        RCLCPP_WARN(node_->get_logger(), "Could not send goal preview: %s", error.what());
+      }
+    }
+  }
+
+  EGOReplanFSM::PreviewContext EGOReplanFSM::livePreviewContext() const
+  {
+    return {planner_manager_->grid_map_, have_odom_ ? std::optional(odom_pos_) : std::nullopt,
+            frontier_centers_, frontier_received_};
+  }
+
+  void EGOReplanFSM::refreshPreviewContext()
+  {
+    if (!goal_input_group_)
+      return;
+    auto next = livePreviewContext();
+    const auto now = std::chrono::steady_clock::now();
+    GridMap::Ptr previous;
+    {
+      std::lock_guard<std::mutex> lock(preview_mutex_);
+      previous = preview_context_.map;
+    }
+    const auto revision = next.map->planningRevision();
+    if ((!previous || revision != preview_map_revision_) && now >= next_preview_snapshot_)
+    {
+      next_preview_snapshot_ = now + std::chrono::milliseconds(250);
+      try
+      {
+        next.map = next.map->planningSnapshot();
+        preview_map_revision_ = revision;
+      }
+      catch (const std::bad_alloc &)
+      {
+        next.map.reset();
+        RCLCPP_ERROR(node_->get_logger(), "Cannot allocate a goal-preview map snapshot");
+      }
+    }
+    else
+      next.map = std::move(previous);
+
+    std::lock_guard<std::mutex> lock(preview_mutex_);
+    preview_context_ = std::move(next);
+  }
+
+  void EGOReplanFSM::enqueueGoal(GoalPose::ConstSharedPtr goal)
+  {
+    const auto & p = goal->pose.position;
+    if (goal->header.frame_id != "map" || !std::isfinite(p.x) ||
+        !std::isfinite(p.y) || !std::isfinite(p.z))
+    {
+      reportGoal(*goal, GoalStatus::REJECTED, "Use finite goal coordinates in the map frame.");
+      return;
+    }
+
+    std::lock_guard<std::mutex> lock(goal_input_mutex_);
+    if (newest_goal_)
+      reportGoal(*newest_goal_, GoalStatus::CANCELED, "Replaced by a newer goal.");
+    reportGoal(*goal, GoalStatus::QUEUED, "Goal received. Preparing to check a safe route.");
+    newest_goal_ = std::move(goal);
+    local_cancel_->store(true);
+    if (global_cancel_)
+      global_cancel_->store(true);
+  }
+
+  void EGOReplanFSM::processLatestGoal()
+  {
+    GoalPose::ConstSharedPtr goal;
+    {
+      std::lock_guard<std::mutex> lock(goal_input_mutex_);
+      goal = std::exchange(newest_goal_, nullptr);
+      if (goal)
+        local_cancel_->store(false);
+    }
+    if (goal)
+    {
+      if (pending_global_goal_ && !pending_global_goal_->reroute)
+        reportGoal(pending_global_goal_->reported_goal, GoalStatus::CANCELED, "Replaced by a newer goal.");
+      pending_global_goal_.reset();
+      global_job_superseded_ = global_job_.valid();
+      waypointCallback(goal, true);
+    }
+  }
+
+  void EGOReplanFSM::publishGoalHeartbeat()
+  {
+    std::lock_guard<std::mutex> lock(goal_feedback_mutex_);
+    if (!current_goal_feedback_ || current_goal_feedback_->stage >= GoalStatus::REACHED)
+      return;
+    auto update = *current_goal_feedback_;
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - feedback_stage_started_).count();
+    if (seconds >= 3)
+    {
+      update.detail += " (" + std::to_string(seconds) + " s in this step)";
+      goal_status_pub_->publish(update);
+    }
+  }
+
   void EGOReplanFSM::reportGoal(const std::optional<geometry_msgs::msg::PoseStamped> &goal,
                                  uint8_t stage, const std::string &detail)
   {
@@ -246,6 +441,15 @@ namespace ego_planner
       update.goal = *goal;
       update.stage = stage;
       update.detail = detail;
+      std::lock_guard<std::mutex> lock(goal_feedback_mutex_);
+      const bool same_goal = current_goal_feedback_ && current_goal_feedback_->goal == *goal;
+      if (same_goal && stage != GoalStatus::QUEUED && current_goal_feedback_->stage >= GoalStatus::REACHED)
+        return;
+      if (same_goal || stage == GoalStatus::QUEUED)
+      {
+        current_goal_feedback_ = update;
+        feedback_stage_started_ = std::chrono::steady_clock::now();
+      }
       goal_status_pub_->publish(update);
     }
   }
@@ -269,8 +473,13 @@ namespace ego_planner
   {
     if (pending_global_goal_ && !pending_global_goal_->reroute)
       reportGoal(pending_global_goal_->reported_goal, GoalStatus::CANCELED, "Replaced by a newer goal.");
-    reportGoal(request.reported_goal, GoalStatus::QUEUED,
-               request.reroute ? "Rebuilding the global route." : "Goal submitted. Waiting for global planning.");
+    if (request.reroute)
+      reportGoal(request.reported_goal, GoalStatus::GLOBAL_SEARCH, "Rechecking the route because this flight segment is blocked.");
+    {
+      std::lock_guard<std::mutex> lock(goal_input_mutex_);
+      if (global_cancel_)
+        global_cancel_->store(true);
+    }
     global_job_superseded_ = global_job_.valid();
     pending_global_goal_ = std::move(request);
     pollGlobalReference();
@@ -297,7 +506,8 @@ namespace ego_planner
       if (px4_offboard_.poll())
         return;
 
-      if (pending_global_goal_ && !global_job_superseded_)
+      if (pending_global_goal_ && !global_job_superseded_ &&
+          (!global_cancel_ || !global_cancel_->load()))
       {
         const auto request = *pending_global_goal_;
         pending_global_goal_.reset();
@@ -310,7 +520,8 @@ namespace ego_planner
         else
         {
           reportGoal(request.reported_goal, request.reroute ? GoalStatus::LOCAL_RETRY : GoalStatus::REJECTED,
-                     std::string(request.reroute ? "Global reroute failed: " : "Global plan rejected: ") + reason);
+                     std::string(request.reroute ? "Could not find a safe detour. " :
+                       "Could not plan a safe route to this goal. ") + reason + ".");
           RCLCPP_WARN(node_->get_logger(), "Global goal (%.3f, %.3f, %.3f) rejected: %s",
                       request.goal.x(), request.goal.y(), request.goal.z(), reason);
         }
@@ -326,22 +537,24 @@ namespace ego_planner
       auto map = planner_manager_->grid_map_->planningSnapshot();
       auto swarm = planner_manager_->swarm_trajs_buf_;
       if (use_astar_global_ && map->useFreeSpaceOnly())
-        reportGoal(request.reported_goal, GoalStatus::GLOBAL_SEARCH, "Searching known free space for a global A* route.");
+        reportGoal(request.reported_goal, GoalStatus::GLOBAL_SEARCH, "Looking for a route through mapped free space.");
+      auto cancel = std::make_shared<std::atomic_bool>(false);
+      {
+        std::lock_guard<std::mutex> lock(goal_input_mutex_);
+        if (newest_goal_)
+          return;
+        global_cancel_ = cancel;
+      }
+      map->setSearchCancellation(cancel);
       global_job_ = std::async(std::launch::async,
-          [manager = planner_manager_.get(), map = std::move(map), swarm = std::move(swarm),
-           start = odom_pos_, velocity = odom_vel_, request, use_astar = use_astar_global_,
-           status_pub = goal_status_pub_]() mutable {
+          [this, map = std::move(map), swarm = std::move(swarm), cancel,
+           start = odom_pos_, velocity = odom_vel_, request, use_astar = use_astar_global_]() mutable {
             GlobalResult result;
-            result.route = manager->buildGlobalReference(map, std::move(swarm), start, velocity,
+            result.route = planner_manager_->buildGlobalReference(map, std::move(swarm), start, velocity,
                 request.goal, request.exact, use_astar, result.failure, [&] {
-                  if (request.reported_goal)
-                  {
-                    GoalStatus update;
-                    update.goal = *request.reported_goal;
-                    update.stage = GoalStatus::GLOBAL_FIT;
-                    update.detail = "Fitting and validating the global B-spline.";
-                    status_pub->publish(update);
-                  }
+                  if (!cancel->load())
+                    reportGoal(request.reported_goal, GoalStatus::GLOBAL_FIT,
+                               "Smoothing the route and checking obstacle clearance.");
                 });
             return result;
           });
@@ -365,7 +578,7 @@ namespace ego_planner
       finishReportedGoal(GoalStatus::CANCELED, "Replaced by a newer goal.");
       active_reported_goal_ = request.reported_goal;
     }
-    reportLocalGoal(GoalStatus::GLOBAL_READY, "Global B-spline validated. Waiting for a safe local trajectory.");
+    reportLocalGoal(GoalStatus::GLOBAL_READY, "Global route passed validation. Checking the next segment for flight.");
 
     auto &reference = planner_manager_->global_data_;
     reference = std::move(route);
@@ -486,7 +699,7 @@ namespace ego_planner
     if (explicit_z && !exact)
     {
       std::string reason, frontier_status;
-      if (previewGoal(*msg, 0.0, reason, frontier_status).poses.empty())
+      if (previewGoal(livePreviewContext(), *msg, 0.0, reason, frontier_status).poses.empty())
       {
         reject(reason);
         RCLCPP_WARN(node_->get_logger(), "3D goal rejected: %s", reason.c_str());
@@ -495,6 +708,16 @@ namespace ego_planner
     }
     px4_offboard_.poll();
     init_pt_ = odom_pos_;
+    if (explicit_z && have_target_)
+    {
+      finishReportedGoal(GoalStatus::CANCELED, "Replaced by a newer goal.");
+      have_target_ = false;
+      have_new_target_ = false;
+      pending_swarm_publish_.reset();
+      if (planner_manager_->local_data_.start_time_.nanoseconds() != 0 && px4_offboard_.ready())
+        callEmergencyStop(odom_pos_);
+      changeFSMExecState(WAIT_TARGET, "NEW_GOAL_HOLD");
+    }
     requestGlobalReference({end_wp, true, exact, false,
                             explicit_z ? std::optional(*msg) : std::nullopt});
   }
@@ -730,6 +953,15 @@ namespace ego_planner
     have_target_ = false;
     have_new_target_ = false;
     have_trigger_ = false;
+    {
+      std::lock_guard<std::mutex> lock(goal_input_mutex_);
+      if (newest_goal_)
+        reportGoal(*newest_goal_, GoalStatus::CANCELED, "PX4 left Offboard mode.");
+      newest_goal_.reset();
+      local_cancel_->store(false);
+      if (global_cancel_)
+        global_cancel_->store(true);
+    }
     pending_global_goal_.reset();
     pending_swarm_publish_.reset();
     planner_manager_->local_data_.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
@@ -741,6 +973,8 @@ namespace ego_planner
   {
     exec_timer_->cancel(); // To avoid blockage
     px4_offboard_.poll();
+    refreshPreviewContext();
+    processLatestGoal();
     pollGlobalReference();
 
     static int fsm_num = 0;
@@ -985,7 +1219,7 @@ namespace ego_planner
     else
       flag_random_poly_init = true;
 
-    for (int i = 0; i < trial_times && have_target_; i++)
+    for (int i = 0; i < trial_times && have_target_ && !local_cancel_->load(); i++)
     {
       if (callReboundReplan(true, flag_random_poly_init))
       {
@@ -1137,14 +1371,17 @@ namespace ego_planner
   bool EGOReplanFSM::callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj)
   {
 
-    if (px4_offboard_.poll() || !have_target_ || !planner_manager_->global_data_.hasSmoothReference())
+    if (px4_offboard_.poll() || local_cancel_->load() || !have_target_ || !planner_manager_->global_data_.hasSmoothReference())
       return false;
     const auto offboard_generation = px4_offboard_.generation();
     getLocalTarget();
 
+    auto map = planner_manager_->grid_map_;
+    map->setSearchCancellation(local_cancel_);
     bool plan_and_refine_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
-    if (px4_offboard_.poll())
+    map->setSearchCancellation(nullptr);
+    if (px4_offboard_.poll() || local_cancel_->load())
       return false;
     have_new_target_ = false;
 
@@ -1181,7 +1418,15 @@ namespace ego_planner
       }
 
       /* 1. publish traj to traj_server */
-      if (!px4_offboard_.publishIfCurrent(offboard_generation, false, [&] { bspline_pub_->publish(bspline); }))
+      bool published = false;
+      if (!px4_offboard_.publishIfCurrent(offboard_generation, false, [&] {
+            std::lock_guard<std::mutex> lock(goal_input_mutex_);
+            if (!newest_goal_)
+            {
+              bspline_pub_->publish(bspline);
+              published = true;
+            }
+          }) || !published)
       {
         px4_offboard_.poll();
         return false;
@@ -1190,7 +1435,7 @@ namespace ego_planner
 
     if (plan_and_refine_success)
       reportLocalGoal(GoalStatus::TRAJECTORY_READY, px4_offboard_.ready() ?
-          "Safe local trajectory published for execution." : "Safe local trajectory ready. Waiting for PX4 Offboard mode.");
+          "A safe flight segment is ready and was sent to the trajectory controller." : "Safe local trajectory ready. Waiting for PX4 Offboard mode.");
 
     return plan_and_refine_success;
   }
@@ -1254,24 +1499,29 @@ namespace ego_planner
     broadcast_bspline_pub_->publish(bspline);
   }
 
-  nav_msgs::msg::Path EGOReplanFSM::previewGoal(const geometry_msgs::msg::PoseStamped &goal,
+  nav_msgs::msg::Path EGOReplanFSM::previewGoal(const PreviewContext &context, const GoalPose &goal,
                                               double tolerance, std::string &rejection_reason,
                                               std::string &frontier_status, uint8_t *suggestion_type)
   {
     using namespace std::chrono_literals;
-    auto map = planner_manager_->grid_map_;
+    auto map = context.map;
+    if (!map)
+    {
+      rejection_reason = "Waiting for EGO’s first map snapshot. Try again shortly.";
+      return {};
+    }
     const bool known_free_only = map->useFreeSpaceOnly();
     const bool global_astar = use_astar_global_ && known_free_only;
     if (goal.header.frame_id != "map")
       rejection_reason = "The goal must be in the map frame. Set RViz Fixed Frame to map.";
-    else if (!have_odom_ || !odom_pos_.allFinite())
+    else if (!context.odometry || !context.odometry->allFinite())
       rejection_reason = "Waiting for valid drone odometry.";
     else if (map->waitingForOctomap())
       rejection_reason = "Waiting for a usable full OctoMap.";
-    else if (!map->isInMap(odom_pos_))
+    else if (!map->isInMap((*context.odometry)))
       rejection_reason = "The drone's current position is outside the planner map bounds.";
-    else if (map->getInflateOccupancy(odom_pos_) > 0 &&
-             (!known_free_only || !map->isUnseen(odom_pos_)))
+    else if (map->getInflateOccupancy((*context.odometry)) > 0 &&
+             (!known_free_only || !map->isUnseen((*context.odometry))))
       rejection_reason = "The drone's current position is in occupied space or inside obstacle clearance.";
     if (!rejection_reason.empty())
       return {};
@@ -1304,9 +1554,9 @@ namespace ego_planner
       rejection_reason = "The goal voxel is unscanned. Move the marker into mapped free space.";
     else if (map->getInflateOccupancy(requested) > 0)
       rejection_reason = "The goal voxel is inside inflated obstacle clearance. Move the marker farther from the obstacle.";
-    else if ((requested - odom_pos_).norm() < 0.25)
+    else if ((requested - (*context.odometry)).norm() < 0.25)
       rejection_reason = "The goal is less than 0.25 m from the drone.";
-    else if (global_astar && !map->searchFreePath(odom_pos_, requested, path, true, deadline, &search_limit_hit))
+    else if (global_astar && !map->searchFreePath((*context.odometry), requested, path, true, deadline, &search_limit_hit))
       rejection_reason = search_limit_hit ?
           "The route search reached its time or node limit before verifying a path." :
           "The goal voxel is free, but no connected known-free route was found from the drone.";
@@ -1319,10 +1569,10 @@ namespace ego_planner
     {
       for (const auto &center : nearby_centers)
       {
-        if (std::chrono::steady_clock::now() >= deadline)
+        if (map->searchCanceled() || std::chrono::steady_clock::now() >= deadline)
           break;
-        if ((center - requested).norm() <= tolerance && (center - odom_pos_).norm() >= 0.25 &&
-            map->searchFreePath(odom_pos_, center, path, true, deadline, &search_limit_hit))
+        if ((center - requested).norm() <= tolerance && (center - (*context.odometry)).norm() >= 0.25 &&
+            map->searchFreePath((*context.odometry), center, path, true, deadline, &search_limit_hit))
         {
           *suggestion_type = Response::SUGGESTION_VOXEL_CENTER;
           break;
@@ -1334,20 +1584,20 @@ namespace ego_planner
     {
       if (!(tolerance > 0.0))
         return {};
-      if (std::chrono::steady_clock::now() >= deadline)
+      if (map->searchCanceled() || std::chrono::steady_clock::now() >= deadline)
       {
         frontier_status = "The preview time limit expired before a frontier could be checked.";
         return {};
       }
-      if (!frontier_centers_ || frontier_centers_->header.frame_id != "map" ||
-          now - frontier_received_ > 3s)
+      if (!context.frontiers || context.frontiers->header.frame_id != "map" ||
+          now - context.frontier_received > 3s)
       {
         frontier_status = "No recent OctoMap frontier data is available.";
         return {};
       }
 
       std::vector<Eigen::Vector3d> candidates;
-      for (const auto &pose : frontier_centers_->poses)
+      for (const auto &pose : context.frontiers->poses)
       {
         const auto &c = pose.position;
         const Eigen::Vector3d center(c.x, c.y, c.z);
@@ -1356,7 +1606,7 @@ namespace ego_planner
         const bool free = known_free_only ? map->isKnownFreePosition(center) :
             !map->isUnknown(center) && map->getOccupancy(center) == 0 && map->getInflateOccupancy(center) == 0;
         if (free && (center - requested).norm() <= tolerance &&
-            (center - odom_pos_).norm() >= 0.25)
+            (center - (*context.odometry)).norm() >= 0.25)
           candidates.push_back(center);
       }
       if (candidates.empty())
@@ -1377,15 +1627,15 @@ namespace ego_planner
           rejection_reason += " Route unverified for the proposed frontier in local planning mode.";
           break;
         }
-        if (std::chrono::steady_clock::now() >= deadline)
+        if (map->searchCanceled() || std::chrono::steady_clock::now() >= deadline)
           break;
-        if (map->searchFreePath(odom_pos_, candidate, path, true, deadline, &search_limit_hit))
+        if (map->searchFreePath((*context.odometry), candidate, path, true, deadline, &search_limit_hit))
           break;
         frontier_limit_hit |= search_limit_hit;
       }
       if (path.empty())
       {
-        frontier_status = frontier_limit_hit || std::chrono::steady_clock::now() >= deadline ?
+        frontier_status = frontier_limit_hit || map->searchCanceled() || std::chrono::steady_clock::now() >= deadline ?
             "The frontier search reached its time or node limit before finding an alternative." :
             "No frontier center was connected to the drone through known free space.";
         return {};

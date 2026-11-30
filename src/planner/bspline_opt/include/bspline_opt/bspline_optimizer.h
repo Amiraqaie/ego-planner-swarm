@@ -156,7 +156,11 @@ namespace ego_planner
 
   private:
     const char *rebound_failure_reason_ = "rebound could not produce a safe trajectory";
-    bool expired() const { return std::chrono::steady_clock::now() >= deadline_; }
+    bool expired() const
+    {
+      return (grid_map_ && grid_map_->searchCanceled()) ||
+             std::chrono::steady_clock::now() >= deadline_;
+    }
     bool fixed_end_ = false;
     std::chrono::steady_clock::time_point deadline_ = std::chrono::steady_clock::time_point::max();
     GridMap::Ptr grid_map_;

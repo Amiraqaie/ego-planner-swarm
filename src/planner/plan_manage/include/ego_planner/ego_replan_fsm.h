@@ -1,6 +1,10 @@
 #ifndef _REBO_REPLAN_FSM_H_
 #define _REBO_REPLAN_FSM_H_
 
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include "ego_planner_interfaces/msg/goal_status.hpp"
 #include <optional>
 #include "ego_planner/px4_offboard.h"
@@ -119,6 +123,50 @@ namespace ego_planner
     void finishReportedGoal(uint8_t stage, const std::string &detail);
     bool global_job_superseded_ = false;
 
+    using GoalPose = geometry_msgs::msg::PoseStamped;
+    using PreviewResponse = ego_planner_interfaces::srv::PreviewGoal::Response;
+    struct PreviewContext
+    {
+      GridMap::Ptr map;
+      std::optional<Eigen::Vector3d> odometry;
+      geometry_msgs::msg::PoseArray::ConstSharedPtr frontiers;
+      std::chrono::steady_clock::time_point frontier_received;
+    };
+    struct PreviewWork
+    {
+      GoalPose goal;
+      double tolerance;
+      bool offer_alternative;
+      std::function<void(PreviewResponse)> reply;
+    };
+    void enqueuePreview(PreviewWork work);
+    void previewLoop();
+    void refreshPreviewContext();
+    PreviewContext livePreviewContext() const;
+    void enqueueGoal(GoalPose::ConstSharedPtr goal);
+    void processLatestGoal();
+    void publishGoalHeartbeat();
+
+    rclcpp::CallbackGroup::SharedPtr goal_input_group_;
+    rclcpp::TimerBase::SharedPtr goal_heartbeat_timer_;
+    std::mutex preview_mutex_;
+    std::condition_variable preview_ready_;
+    std::optional<PreviewWork> pending_preview_;
+    PreviewContext preview_context_;
+    std::shared_ptr<std::atomic_bool> preview_cancel_;
+    size_t preview_map_revision_ = 0;
+    std::chrono::steady_clock::time_point next_preview_snapshot_;
+    bool preview_stopping_ = false;
+    std::thread preview_thread_;
+
+    std::mutex goal_input_mutex_;
+    GoalPose::ConstSharedPtr newest_goal_;
+    std::shared_ptr<std::atomic_bool> local_cancel_ = std::make_shared<std::atomic_bool>(false);
+    std::shared_ptr<std::atomic_bool> global_cancel_;
+    std::mutex goal_feedback_mutex_;
+    std::optional<GoalStatus> current_goal_feedback_;
+    std::chrono::steady_clock::time_point feedback_stage_started_;
+
     void cancelOffboardGoal();
 
     /* ROS utils */
@@ -161,7 +209,7 @@ namespace ego_planner
     void requestGlobalReference(GlobalRequest request);
     void pollGlobalReference();
     void activateGlobalReference(const GlobalRequest &request, GlobalTrajData route);
-    nav_msgs::msg::Path previewGoal(const geometry_msgs::msg::PoseStamped &goal,
+    nav_msgs::msg::Path previewGoal(const PreviewContext &context, const GoalPose &goal,
                                     double tolerance, std::string &rejection_reason,
                                     std::string &frontier_status, uint8_t *suggestion_type = nullptr);
     bool globalPathBlocked();

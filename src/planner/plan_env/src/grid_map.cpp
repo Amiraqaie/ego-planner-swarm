@@ -605,6 +605,8 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
     if (use_metric_cost && exact && cur.f >= goal_cost)
       break;
     ++expanded;
+    if (searchCanceled())
+      return false;
     if ((exact || confidence_edge) && (local || confidence_edge || expanded % 128 == 0) && std::chrono::steady_clock::now() >= deadline)
     {
       if (search_limit_hit)
@@ -723,7 +725,7 @@ void GridMap::shortcutGlobalPath(const std::vector<Eigen::Vector3d> &raw, std::v
     prefix_cost.assign(raw.size(), 0.0);
     for (size_t i = 1; i < raw.size(); ++i)
     {
-      if (std::chrono::steady_clock::now() >= deadline)
+      if (searchCanceled() || std::chrono::steady_clock::now() >= deadline)
       {
         path = raw;
         return;
@@ -736,13 +738,13 @@ void GridMap::shortcutGlobalPath(const std::vector<Eigen::Vector3d> &raw, std::v
   size_t i = 0;
   while (i + 1 < raw.size())
   {
-    if (std::chrono::steady_clock::now() >= deadline)
+    if (searchCanceled() || std::chrono::steady_clock::now() >= deadline)
     {
       path.insert(path.end(), raw.begin() + i + 1, raw.end());
       break;
     }
     size_t j = raw.size() - 1;
-    while (j > i + 1 && std::chrono::steady_clock::now() < deadline)
+    while (j > i + 1 && !searchCanceled() && std::chrono::steady_clock::now() < deadline)
     {
       if ((raw[j] - raw[i]).norm() <= mp_.free_astar_max_seg_)
       {
@@ -752,7 +754,7 @@ void GridMap::shortcutGlobalPath(const std::vector<Eigen::Vector3d> &raw, std::v
       }
       --j;
     }
-    if (std::chrono::steady_clock::now() >= deadline)
+    if (searchCanceled() || std::chrono::steady_clock::now() >= deadline)
       j = i + 1;
     path.push_back(raw[j]);
     i = j;
@@ -1482,6 +1484,7 @@ void GridMap::forceFreeAroundOdom()
 
 void GridMap::freeOctomapCallback(const octomap_msgs::msg::Octomap::ConstSharedPtr msg)
 {
+  ++planning_revision_;
   const bool import_free = mp_.use_free_space_only_ && mp_.free_from_octomap_;
   const bool import_obstacles = mp_.obstacles_from_octomap_;
   // Publish only after the dense occupancy and clearance field have been updated.

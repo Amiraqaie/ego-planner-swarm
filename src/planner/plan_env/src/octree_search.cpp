@@ -340,7 +340,7 @@ private:
   enum Confidence { Unknown, Blocked, Free };
   static constexpr size_t marker_limit_ = 3000;
 
-  bool expired() const { return Clock::now() >= deadline_; }
+  bool expired() const { return map_.searchCanceled() || Clock::now() >= deadline_; }
   int width(int depth) const { return 1 << (tree_depth_ - depth); }
   bool validKey(const Key &k) const { return (k.array() >= 0).all() && (k.array() < size_).all(); }
 
@@ -669,7 +669,7 @@ bool GridMap::searchOctreePath(const Point &start, const Point &goal, std::vecto
   bool fallback = false;
   const auto edge_cost = [&](const Point &a, const Point &b) { return search.segment(a, b); };
   const int remaining_nodes = mp_.free_astar_max_nodes_ - search.expanded();
-  if (admissible && !reached && global_octree_fallback_ && remaining_nodes > 0 && Clock::now() < deadline)
+  if (admissible && !reached && global_octree_fallback_ && remaining_nodes > 0 && !searchCanceled() && Clock::now() < deadline)
   {
     fallback = true;
     std::vector<Point> fallback_raw, fallback_path;
@@ -687,7 +687,7 @@ bool GridMap::searchOctreePath(const Point &start, const Point &goal, std::vecto
   }
   if (path.empty() && raw.size() >= 2)
     shortcutGlobalPath(raw, path, edge_cost, deadline);
-  if (std::atomic_load(&octree_snapshot_) != tree)
+  if (searchCanceled() || std::atomic_load(&octree_snapshot_) != tree)
   {
     path.clear();
     return false;

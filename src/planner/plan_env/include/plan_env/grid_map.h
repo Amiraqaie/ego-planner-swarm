@@ -1,6 +1,7 @@
 #ifndef _GRID_MAP_H
 #define _GRID_MAP_H
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -242,10 +243,18 @@ public:
   typedef std::shared_ptr<GridMap> Ptr;
   // Call from the map callback group before handing planning to a worker.
   Ptr planningSnapshot() const;
+  size_t planningRevision() const { return planning_revision_; }
+  void setSearchCancellation(std::shared_ptr<std::atomic_bool> canceled)
+  {
+    canceled_ = std::move(canceled);
+  }
+  bool searchCanceled() const { return canceled_ && canceled_->load(std::memory_order_relaxed); }
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
 private:
+  size_t planning_revision_ = 0;
+  std::shared_ptr<std::atomic_bool> canceled_;
   MappingParameters mp_;
   MappingData md_;
   std::vector<float> clearance_cost_;

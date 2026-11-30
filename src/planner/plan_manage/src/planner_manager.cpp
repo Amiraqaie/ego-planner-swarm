@@ -149,6 +149,8 @@ namespace ego_planner
     static int count = 0;
     printf("\033[47;30m\n[drone %d replan %d]==============================================\033[0m\n", pp_.drone_id, count++);
 
+    if (grid_map_->searchCanceled())
+      return false;
     local_planning_failure_ = "Could not build a usable initial local trajectory.";
     if ((start_pt - local_target_pt).norm() < 0.2)
     {
@@ -415,13 +417,15 @@ namespace ego_planner
         visualization_->displayInitPathList(point_set, 0.2, 0);
       }
 
+      if (grid_map_->searchCanceled())
+        return false;
       cout << "plan_success=" << flag_step_1_success << endl;
       if (!flag_step_1_success)
       {
         const bool guide_failed = bspline_optimizer_->replanDiagnostics().local_failures > 0;
         const std::string failure = guide_failed ?
-            "Local rebound retry: could not find a compatible collision guide." :
-            std::string("Local rebound retry: ") + bspline_optimizer_->reboundFailureReason();
+            "No clear way around an obstacle on the next segment. Trying another local path." :
+            std::string("The next flight segment needs another attempt: ") + bspline_optimizer_->reboundFailureReason() + ".";
         if (retryWithoutTracking())
           continue;
         if (route_seed)
@@ -508,6 +512,8 @@ namespace ego_planner
         duration, displacement.norm(), diagnostics.local_attempts, diagnostics.reuse_successes);
     bspline_optimizer_->logCostBreakdown("local", pos, (t_init + t_opt + t_refine).seconds() * 1000.0, rebound_collision);
     // save planned results
+    if (grid_map_->searchCanceled())
+      return false;
     local_planning_failure_.clear();
     updateTrajInfo(pos, rclcpp::Clock().now());
 
