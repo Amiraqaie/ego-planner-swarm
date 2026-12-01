@@ -48,6 +48,7 @@ using Scan = ego_planner_interfaces::action::Scan360;
 using ScanHandle = rclcpp_action::ServerGoalHandle<Scan>;
 using SteadyClock = std::chrono::steady_clock;
 constexpr double full_turn = 6.283185307179586;
+constexpr double scan_turn = full_turn * 0.5;
 constexpr double scan_yaw_tolerance = 0.08;
 constexpr double scan_max_speed = 0.20;
 constexpr double scan_max_drift = 0.35;
@@ -381,15 +382,15 @@ void cmdCallback()
       else if ((odom_position - pos).norm() > scan_max_drift)
         finishScan("Position drift exceeded the scan limit.");
       else if (std::chrono::duration<double>(now - scan.started).count() >
-               full_turn / max_yaw_rate_ + 8.0)
+               scan_turn / max_yaw_rate_ + 8.0)
         finishScan("Odometry did not confirm a complete turn before timeout.");
       else
       {
         const double dt = std::min(0.05, std::chrono::duration<double>(now - scan.last_command).count());
         scan.last_command = now;
-        scan.command_angle = std::min(full_turn, scan.command_angle + max_yaw_rate_ * dt);
+        scan.command_angle = std::min(scan_turn, scan.command_angle + max_yaw_rate_ * dt);
         scan_hold->yaw = std::remainder(scan.start_yaw + scan.command_angle, full_turn);
-        if (scan.command_angle < full_turn)
+        if (scan.command_angle < scan_turn)
           yaw_yawdot.second = max_yaw_rate_;
         if (now - scan.last_feedback >= std::chrono::milliseconds(200))
         {
@@ -398,10 +399,10 @@ void cmdCallback()
           scan.handle->publish_feedback(feedback);
           scan.last_feedback = now;
         }
-        if (scan.command_angle >= full_turn &&
-            scan.measured_angle >= full_turn - scan_yaw_tolerance &&
+        if (scan.command_angle >= scan_turn &&
+            scan.measured_angle >= scan_turn - scan_yaw_tolerance &&
             std::abs(std::remainder(odom_yaw_ - scan_hold->yaw, full_turn)) <= scan_yaw_tolerance)
-          finishScan("Full turn confirmed by odometry.", true);
+          finishScan("180-degree turn confirmed by odometry.", true);
       }
     }
     yaw_yawdot.first = scan_hold->yaw;

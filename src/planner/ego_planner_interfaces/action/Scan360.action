@@ -1,4 +1,4 @@
-# Rotate once while holding the current map position.
+# Rotate 180 degrees while holding the current map position.
 ---
 float64 rotation_rad
 string message
