@@ -38,7 +38,13 @@ namespace ego_planner
         const GridMap::Ptr &map, SwarmTrajData swarm,
         const Eigen::Vector3d &start, const Eigen::Vector3d &velocity,
         const Eigen::Vector3d &goal, bool exact, bool use_astar, std::string &failure,
-        const std::function<void()> &on_fit);
+        const std::function<void()> &on_fit,
+        const std::optional<Eigen::Vector3d> &via = std::nullopt);
+    static constexpr double waypoint_tolerance = 0.35;
+    bool prepareWaypointHandoff(const LocalTrajData &previous);
+    static void evaluateLocalCommand(LocalTrajData &trajectory, const rclcpp::Time &time,
+                                     Eigen::Vector3d &position, Eigen::Vector3d &velocity,
+                                     Eigen::Vector3d &acceleration);
     const std::string &localPlanningFailure() const { return local_planning_failure_; }
     bool validateGlobalReference(GlobalTrajData &route, const char **reason);
 
@@ -98,7 +104,8 @@ namespace ego_planner
     bool fitGlobalRoute(GridMap &map, GlobalTrajData &route,
                         const Eigen::Vector3d &start, const Eigen::Vector3d &velocity,
                         const vector<Eigen::Vector3d> &waypoints,
-                        const vector<Eigen::Vector3d> &raw_route, std::string &failure);
+                        const vector<Eigen::Vector3d> &raw_route, std::string &failure,
+                        const std::optional<Eigen::Vector3d> &via);
     bool sampleGridRoute(const Eigen::Vector3d &start, const Eigen::Vector3d &end,
                          vector<Eigen::Vector3d> &samples);
 

@@ -105,6 +105,7 @@ namespace ego_planner
       bool exact;
       bool reroute;
       std::optional<geometry_msgs::msg::PoseStamped> reported_goal;
+      std::optional<Eigen::Vector3d> via = std::nullopt;
     };
     std::optional<GlobalRequest> pending_global_goal_;
     struct GlobalResult
@@ -124,6 +125,13 @@ namespace ego_planner
     bool global_job_superseded_ = false;
 
     using GoalPose = geometry_msgs::msg::PoseStamped;
+    std::optional<GoalPose> waypoint_being_passed_;
+    void queueNextWaypoint(GoalPose::ConstSharedPtr goal);
+    void cancelNextWaypoint();
+    void updateWaypointPassage();
+    bool activateContinuation(const GlobalRequest &request, GlobalTrajData route);
+    void displayGlobalReference();
+    bool publishLocalSpline(uint64_t offboard_generation);
     using PreviewResponse = ego_planner_interfaces::srv::PreviewGoal::Response;
     struct PreviewContext
     {
@@ -175,6 +183,8 @@ namespace ego_planner
 
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr waypoint_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr waypoint_3d_sub_;
+    rclcpp::Subscription<GoalPose>::SharedPtr next_waypoint_sub_;
+    rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr cancel_next_waypoint_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr frontier_centers_sub_;
     geometry_msgs::msg::PoseArray::ConstSharedPtr frontier_centers_;

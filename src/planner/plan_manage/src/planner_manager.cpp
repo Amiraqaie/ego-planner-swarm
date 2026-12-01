@@ -6,6 +6,25 @@
 
 namespace ego_planner
 {
+  namespace
+  {
+  std::optional<double> waypointTime(UniformBspline &spline, const Eigen::Vector3d &point)
+  {
+    const double duration = spline.getTimeSum();
+    const double speed = spline.getDerivative().getMaxControlPointNorm();
+    const double count = std::ceil(duration * std::max(speed, 0.1) / 0.05);
+    if (!std::isfinite(count) || count < 0.0 || count > 8192)
+      return std::nullopt;
+    const int intervals = std::max(1, static_cast<int>(count));
+    for (int i = 0; i <= intervals; ++i)
+    {
+      const double t = duration * i / intervals;
+      if ((spline.evaluateDeBoorT(t) - point).norm() <= EGOPlannerManager::waypoint_tolerance)
+        return t;
+    }
+    return std::nullopt;
+  }
+  }
 
   EGOPlannerManager::EGOPlannerManager() {}
 
@@ -514,6 +533,13 @@ namespace ego_planner
     // save planned results
     if (grid_map_->searchCanceled())
       return false;
+    const auto &route = global_data_;
+    if (route.via_waypoint_ && route.local_reference_end_ >= route.via_time_ &&
+        !waypointTime(pos, *route.via_waypoint_))
+    {
+      local_planning_failure_ = "Local spline would bypass the previous waypoint.";
+      return false;
+    }
     local_planning_failure_.clear();
     updateTrajInfo(pos, rclcpp::Clock().now());
 
@@ -645,6 +671,60 @@ namespace ego_planner
     return freeBezier(map, left, depth - 1, deadline, reason) &&
            freeBezier(map, right, depth - 1, deadline, reason);
   }
+  }
+
+  void EGOPlannerManager::evaluateLocalCommand(LocalTrajData &trajectory, const rclcpp::Time &time,
+                                                Eigen::Vector3d &position, Eigen::Vector3d &velocity,
+                                                Eigen::Vector3d &acceleration)
+  {
+    const double elapsed = std::clamp((time - trajectory.start_time_).seconds(), 0.0, trajectory.duration_);
+    position = trajectory.position_traj_.evaluateDeBoorT(elapsed);
+    velocity.setZero();
+    acceleration.setZero();
+    if (elapsed < trajectory.duration_)
+    {
+      velocity = trajectory.velocity_traj_.evaluateDeBoorT(elapsed);
+      acceleration = trajectory.acceleration_traj_.evaluateDeBoorT(elapsed);
+    }
+  }
+
+  bool EGOPlannerManager::prepareWaypointHandoff(const LocalTrajData &previous)
+  {
+    auto old = previous;
+    const auto handoff = rclcpp::Clock().now();
+    Eigen::Vector3d position, velocity, acceleration;
+    evaluateLocalCommand(old, handoff, position, velocity, acceleration);
+    if ((position - local_data_.start_pos_).norm() > 0.20)
+    {
+      local_planning_failure_ = "The running spline advanced too far during the handoff solve.";
+      return false;
+    }
+    auto &candidate = local_data_.position_traj_;
+    const double dt = candidate.getInterval();
+    Eigen::MatrixXd controls = candidate.getControlPoint();
+    fixBoundary(controls, dt, position, velocity, acceleration, false);
+    UniformBspline spline(controls, 3, dt);
+    spline.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
+    double ratio;
+    const char *reason = "kinematic limit";
+    if (!spline.checkFeasibility(ratio, false) ||
+        !validateGlobalSpline(*grid_map_, spline, 0.0, spline.getTimeSum(), deadline, &reason))
+    {
+      local_planning_failure_ = std::string("Handoff spline failed validation: ") + reason;
+      return false;
+    }
+    const auto &route = global_data_;
+    if (route.via_waypoint_ && route.local_reference_end_ >= route.via_time_ &&
+        !waypointTime(spline, *route.via_waypoint_))
+    {
+      local_planning_failure_ = "The handoff would bypass the previous waypoint.";
+      return false;
+    }
+    // Keep the ID allocated by reboundReplan and retain the sampled time origin.
+    --local_data_.traj_id_;
+    updateTrajInfo(spline, handoff);
+    return true;
   }
 
   bool EGOPlannerManager::validateGlobalSpline(GridMap &map, UniformBspline &spline, double begin, double end,
@@ -848,6 +928,13 @@ namespace ego_planner
     const char *reason = nullptr;
     if (!validateGlobalSpline(map, spline, 0.0, spline.getTimeSum(), deadline, &reason))
       return reject(reason);
+    if (route.via_waypoint_)
+    {
+      const auto crossing = waypointTime(spline, *route.via_waypoint_);
+      if (!crossing)
+        return reject("optimized spline cuts past the previous waypoint");
+      route.via_time_ = *crossing;
+    }
     route.setGlobalSpline(spline);
     global_optimizer_->logCostBreakdown("global", spline,
         std::chrono::duration<double, std::milli>(Clock::now() - start).count(), rebound_collision);
@@ -940,6 +1027,16 @@ namespace ego_planner
       }
     }
     route.global_duration_ = duration;
+    if (route.via_waypoint_)
+    {
+      const auto crossing = waypointTime(spline, *route.via_waypoint_);
+      if (!crossing)
+      {
+        failure = "fallback spline bypasses the previous waypoint";
+        return false;
+      }
+      route.via_time_ = *crossing;
+    }
     route.setGlobalSpline(spline);
     RCLCPP_INFO(rclcpp::get_logger("ego_planner.global_spline"),
                 "Conservative global B-spline accepted: edges=%zu controls=%zu duration=%.3fs",
@@ -986,7 +1083,8 @@ namespace ego_planner
   bool EGOPlannerManager::fitGlobalRoute(GridMap &map, GlobalTrajData &route,
                                         const Eigen::Vector3d &start_pos, const Eigen::Vector3d &start_vel,
                                        const vector<Eigen::Vector3d> &waypoints,
-                                       const vector<Eigen::Vector3d> &raw_route, std::string &failure)
+                                       const vector<Eigen::Vector3d> &raw_route, std::string &failure,
+                                       const std::optional<Eigen::Vector3d> &via)
   {
     if (waypoints.empty() || raw_route.size() < 2)
       return false;
@@ -1151,6 +1249,7 @@ namespace ego_planner
       }
     }
     route.resetReference(from, rclcpp::Clock().now());
+    route.via_waypoint_ = via;
     route.raw_route_ = raw_route;
     route.simplified_route_ = std::move(points);
     raw_times.back() = from;
@@ -1171,7 +1270,7 @@ namespace ego_planner
       const GridMap::Ptr &map, SwarmTrajData swarm,
       const Eigen::Vector3d &start, const Eigen::Vector3d &velocity,
       const Eigen::Vector3d &goal, bool exact, bool use_astar, std::string &failure,
-      const std::function<void()> &on_fit)
+      const std::function<void()> &on_fit, const std::optional<Eigen::Vector3d> &via)
   {
     GlobalTrajData route;
     auto &optimizer = *global_optimizer_;
@@ -1180,17 +1279,31 @@ namespace ego_planner
     optimizer.setSwarmTrajs(&swarm);
 
     bool fitted = false;
-    if (use_astar && map->useFreeSpaceOnly())
+    if ((use_astar && map->useFreeSpaceOnly()) || via)
     {
       vector<Eigen::Vector3d> path, raw;
-      const bool reached = map->searchFreePath(start, goal, path, exact,
+      bool reached = map->searchFreePath(start, via ? *via : goal, path, via.has_value() || exact,
           std::chrono::steady_clock::time_point::max(), nullptr, &raw);
+      if (via && reached)
+      {
+        vector<Eigen::Vector3d> onward, raw_onward;
+        reached = map->searchFreePath(*via, goal, onward, true,
+            std::chrono::steady_clock::time_point::max(), nullptr, &raw_onward);
+        if (reached && onward.size() >= 2 && raw_onward.size() >= 2)
+        {
+          // Keep the old waypoint as the common endpoint of the two A* legs.
+          path.insert(path.end(), onward.begin() + 1, onward.end());
+          raw.insert(raw.end(), raw_onward.begin() + 1, raw_onward.end());
+        }
+        else
+          reached = false;
+      }
       if (path.size() >= 2 && (reached || (!exact && (path.back() - start).norm() >= 0.5)))
       {
         const vector<Eigen::Vector3d> waypoints(path.begin() + 1, path.end());
         failure = "A* route could not be prepared for spline fitting";
         on_fit();
-        fitted = fitGlobalRoute(*map, route, start, velocity, waypoints, raw, failure);
+        fitted = fitGlobalRoute(*map, route, start, velocity, waypoints, raw, failure, via);
       }
       else
       {
