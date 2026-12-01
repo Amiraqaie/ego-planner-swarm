@@ -5,8 +5,12 @@
 #include "std_msgs/msg/empty.hpp"
 #include "visualization_msgs/msg/marker.hpp"
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
+#include <ego_planner_interfaces/action/scan360.hpp>
+#include <ego_planner_interfaces/msg/goal_status.hpp>
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include "std_msgs/msg/int32.hpp"
 #include "ego_planner/px4_offboard.h"
 
@@ -38,11 +42,87 @@ double last_yaw_, last_yaw_dot_;
 double time_forward_;
 double max_yaw_rate_;
 
+namespace
+{
+using Scan = ego_planner_interfaces::action::Scan360;
+using ScanHandle = rclcpp_action::ServerGoalHandle<Scan>;
+using SteadyClock = std::chrono::steady_clock;
+constexpr double full_turn = 6.283185307179586;
+constexpr double scan_yaw_tolerance = 0.08;
+constexpr double scan_max_speed = 0.20;
+constexpr double scan_max_drift = 0.35;
+
+struct ScanHold
+{
+  Eigen::Vector3d position;
+  double yaw;
+};
+
+struct ActiveScan
+{
+  std::shared_ptr<ScanHandle> handle;
+  SteadyClock::time_point started;
+  SteadyClock::time_point last_command;
+  SteadyClock::time_point last_feedback;
+  double start_yaw;
+  double command_angle = 0.0;
+  double measured_angle = 0.0;
+};
+
+std::optional<ScanHold> scan_hold;
+std::optional<ActiveScan> active_scan;
+SteadyClock::time_point last_odom;
+Eigen::Vector3d odom_position;
+double odom_speed = 0.0;
+bool scan_reserved = false;
+bool new_goal_pending = false;
+
+bool freshOdometry()
+{
+  return last_odom != SteadyClock::time_point{} &&
+         SteadyClock::now() - last_odom < std::chrono::milliseconds(500);
+}
+
+void finishScan(const char *message, bool succeeded = false)
+{
+  if (!active_scan)
+    return;
+  auto handle = active_scan->handle;
+  auto result = std::make_shared<Scan::Result>();
+  result->rotation_rad = active_scan->measured_angle;
+  result->message = message;
+  active_scan.reset();
+  if (handle->is_canceling())
+    handle->canceled(result);
+  else if (succeeded)
+    handle->succeed(result);
+  else
+    handle->abort(result);
+}
+}  // namespace
+
 void odomCallback(nav_msgs::msg::Odometry::ConstSharedPtr msg)
 {
   const auto &q = msg->pose.pose.orientation;
-  odom_yaw_ = atan2(2.0 * (q.w * q.z + q.x * q.y),
-                    1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  const double quaternion_norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+  if (!std::isfinite(quaternion_norm) || quaternion_norm < 1e-6)
+    return;
+  const double yaw = atan2(2.0 * (q.w * q.z + q.x * q.y),
+                          1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  if (!std::isfinite(yaw))
+    return;
+  if (active_scan)
+    active_scan->measured_angle += std::remainder(yaw - odom_yaw_, full_turn);
+  odom_yaw_ = yaw;
+  const auto &p = msg->pose.pose.position;
+  const auto &v = msg->twist.twist.linear;
+  const Eigen::Vector3d position(p.x, p.y, p.z), velocity(v.x, v.y, v.z);
+  if (msg->header.frame_id == "map" && position.allFinite() && velocity.allFinite())
+  {
+    odom_position = position;
+    odom_speed = velocity.norm();
+    last_odom = SteadyClock::now();
+  }
 }
 
 void publishActivePath()
@@ -80,6 +160,9 @@ void clearTrajectory()
 
 void cancelOffboardGoal()
 {
+  finishScan("Lost Offboard during the scan.");
+  scan_hold.reset();
+  new_goal_pending = false;
   canceled_goal_reference_traj_id_ = goal_reference_traj_id_;
   clearTrajectory();
 }
@@ -90,6 +173,8 @@ void newGoalCallback(std_msgs::msg::Int32::ConstSharedPtr msg)
   if (msg->data < min_valid_traj_id_ || msg->data < traj_id_)
     return;
 
+  finishScan("A navigation goal replaced the scan.");
+  new_goal_pending = true;
   clearTrajectory();
   min_valid_traj_id_ = static_cast<int64_t>(msg->data) + 1;
   goal_reference_traj_id_ = msg->data;
@@ -145,6 +230,9 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
   if (!std::isfinite(duration) || duration <= 0.0)
     return;
 
+  finishScan("A new flight trajectory replaced the scan.");
+  scan_hold.reset();
+  new_goal_pending = false;
   start_time_ = rclcpp::Time(msg->start_time, RCL_SYSTEM_TIME);
   traj_id_ = msg->traj_id;
 
@@ -254,14 +342,18 @@ void cmdCallback()
 {
   px4_offboard_.poll();
   const auto offboard_generation = px4_offboard_.generation();
-  if (!receive_traj_ || !px4_offboard_.ready())
+  if ((!receive_traj_ && !scan_hold) || !px4_offboard_.ready())
     return;
 
   rclcpp::Time time_now = rclcpp::Clock().now();
-  start_time_ = px4_offboard_.executionStart(start_time_);
-  double t_cur = (time_now - start_time_).seconds();
-  if (t_cur < 0.0)
-    return;
+  double t_cur = 0.0;
+  if (!scan_hold)
+  {
+    start_time_ = px4_offboard_.executionStart(start_time_);
+    t_cur = (time_now - start_time_).seconds();
+    if (t_cur < 0.0)
+      return;
+  }
 
   const bool first_command = reset_on_next_traj_;
   if (first_command)
@@ -275,7 +367,47 @@ void cmdCallback()
   std::pair<double, double> yaw_yawdot(0, 0);
 
   // static rclcpp::Time time_last = clock.now();
-  if (t_cur < traj_duration_)
+  if (scan_hold)
+  {
+    pos = scan_hold->position;
+    if (active_scan)
+    {
+      auto &scan = *active_scan;
+      const auto now = SteadyClock::now();
+      if (scan.handle->is_canceling())
+        finishScan("Scan canceled. Holding position.");
+      else if (!freshOdometry())
+        finishScan("Odometry became stale during the scan.");
+      else if ((odom_position - pos).norm() > scan_max_drift)
+        finishScan("Position drift exceeded the scan limit.");
+      else if (std::chrono::duration<double>(now - scan.started).count() >
+               full_turn / max_yaw_rate_ + 8.0)
+        finishScan("Odometry did not confirm a complete turn before timeout.");
+      else
+      {
+        const double dt = std::min(0.05, std::chrono::duration<double>(now - scan.last_command).count());
+        scan.last_command = now;
+        scan.command_angle = std::min(full_turn, scan.command_angle + max_yaw_rate_ * dt);
+        scan_hold->yaw = std::remainder(scan.start_yaw + scan.command_angle, full_turn);
+        if (scan.command_angle < full_turn)
+          yaw_yawdot.second = max_yaw_rate_;
+        if (now - scan.last_feedback >= std::chrono::milliseconds(200))
+        {
+          auto feedback = std::make_shared<Scan::Feedback>();
+          feedback->rotation_rad = scan.measured_angle;
+          scan.handle->publish_feedback(feedback);
+          scan.last_feedback = now;
+        }
+        if (scan.command_angle >= full_turn &&
+            scan.measured_angle >= full_turn - scan_yaw_tolerance &&
+            std::abs(std::remainder(odom_yaw_ - scan_hold->yaw, full_turn)) <= scan_yaw_tolerance)
+          finishScan("Full turn confirmed by odometry.", true);
+      }
+    }
+    yaw_yawdot.first = scan_hold->yaw;
+    pos_f = pos;
+  }
+  else if (t_cur < traj_duration_)
   {
     pos = traj_[0].evaluateDeBoorT(t_cur);
     vel = traj_[1].evaluateDeBoorT(t_cur);
@@ -306,7 +438,7 @@ void cmdCallback()
   cmd.header.stamp = time_now;
   cmd.header.frame_id = "map";
   cmd.trajectory_flag = quadrotor_msgs::msg::PositionCommand::TRAJECTORY_STATUS_READY;
-  cmd.trajectory_id = traj_id_;
+  cmd.trajectory_id = std::max<int64_t>(0, traj_id_);
 
   cmd.position.x = pos(0);
   cmd.position.y = pos(1);
@@ -352,6 +484,12 @@ int main(int argc, char **argv)
       "odom_world", 10, odomCallback);
   auto goal_sub = node->create_subscription<std_msgs::msg::Int32>(
       "/ego/new_goal", 10, newGoalCallback);
+  using GoalStatus = ego_planner_interfaces::msg::GoalStatus;
+  auto status_sub = node->create_subscription<GoalStatus>(
+      "/ego/goal_status", 30, [](const GoalStatus::ConstSharedPtr &status) {
+        if (status->stage >= GoalStatus::REACHED)
+          new_goal_pending = false;
+      });
   pos_cmd_pub = node->create_publisher<quadrotor_msgs::msg::PositionCommand>(
       "/position_cmd",
       50);
@@ -386,6 +524,26 @@ int main(int argc, char **argv)
     rclcpp::shutdown();
     return 1;
   }
+
+  auto scan_server = rclcpp_action::create_server<Scan>(
+      node, "/ego/scan_360",
+      [](const rclcpp_action::GoalUUID &, Scan::Goal::ConstSharedPtr) {
+        px4_offboard_.poll();
+        const bool travelling = receive_traj_ &&
+            (rclcpp::Clock().now() - px4_offboard_.executionStart(start_time_)).seconds() < traj_duration_;
+        if (!px4_offboard_.ready() || !freshOdometry() || odom_speed > scan_max_speed ||
+            travelling || new_goal_pending || scan_reserved || active_scan)
+          return rclcpp_action::GoalResponse::REJECT;
+        scan_reserved = true;
+        return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+      },
+      [](const std::shared_ptr<ScanHandle> &) { return rclcpp_action::CancelResponse::ACCEPT; },
+      [](const std::shared_ptr<ScanHandle> &handle) {
+        scan_reserved = false;
+        const auto now = SteadyClock::now();
+        scan_hold = ScanHold{odom_position, odom_yaw_};
+        active_scan = ActiveScan{handle, now, now, now, odom_yaw_};
+      });
 
   last_yaw_ = 0.0;
   last_yaw_dot_ = 0.0;

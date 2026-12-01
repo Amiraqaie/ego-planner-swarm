@@ -14,6 +14,7 @@ endif()
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
 find_package(px4_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(quadrotor_msgs REQUIRED)
@@ -89,7 +90,7 @@ add_executable(traj_server src/traj_server.cpp)
 
 ament_target_dependencies(traj_server 
                           std_msgs px4_msgs
-                          rclcpp nav_msgs 
+                          rclcpp rclcpp_action ego_planner_interfaces nav_msgs
                           visualization_msgs geometry_msgs 
                           quadrotor_msgs plan_env 
                           path_searching bspline_opt 

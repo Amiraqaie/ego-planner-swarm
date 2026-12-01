@@ -1,0 +1,6 @@
+# Rotate once while holding the current map position.
+---
+float64 rotation_rad
+string message
+---
+float64 rotation_rad
