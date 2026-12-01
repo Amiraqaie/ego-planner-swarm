@@ -422,6 +422,7 @@ namespace ego_planner
       if (pending_global_goal_ && !pending_global_goal_->reroute)
         reportGoal(pending_global_goal_->reported_goal, GoalStatus::CANCELED, "Replaced by a newer goal.");
       pending_global_goal_.reset();
+      prepared_continuation_.reset();
       global_job_superseded_ = global_job_.valid();
       waypointCallback(goal, true);
     }
@@ -468,6 +469,7 @@ namespace ego_planner
       return;
     reportGoal(pending_global_goal_->reported_goal, GoalStatus::CANCELED, "Queued waypoint canceled.");
     pending_global_goal_.reset();
+    prepared_continuation_.reset();
     global_job_superseded_ = global_job_.valid();
     std::lock_guard<std::mutex> lock(goal_input_mutex_);
     if (global_cancel_)
@@ -552,11 +554,47 @@ namespace ego_planner
     }
     global_job_superseded_ = global_job_.valid();
     pending_global_goal_ = std::move(request);
+    prepared_continuation_.reset();
     pollGlobalReference();
   }
 
   void EGOReplanFSM::pollGlobalReference()
   {
+    if (prepared_continuation_)
+    {
+      const auto now = std::chrono::steady_clock::now();
+      if (now < next_handoff_attempt_ || exec_state_ == EMERGENCY_STOP)
+        return;
+      const auto request = *pending_global_goal_;
+      const char *reason = "route no longer valid";
+      if (planner_manager_->validateGlobalReference(*prepared_continuation_, &reason))
+      {
+        if (activateContinuation(request, *prepared_continuation_))
+        {
+          prepared_continuation_.reset();
+          pending_global_goal_.reset();
+          return;
+        }
+        // A safe route can fail to join at one instant, for example when the
+        // current spline is near its acceleration limit. Reuse the route and
+        // solve from a new execution state while the original spline runs.
+        if (prepared_continuation_ && ++handoff_attempts_ < 5)
+        {
+          if (handoff_attempts_ == 1)
+            reportGoal(request.reported_goal, GoalStatus::LOCAL_RETRY,
+                "The route is ready. Waiting for a safe join while following the current segment.");
+          next_handoff_attempt_ = now + std::chrono::milliseconds(150);
+          return;
+        }
+        reason = "no continuous local join passed validation";
+      }
+      reportGoal(request.reported_goal, GoalStatus::REJECTED,
+          std::string("Next waypoint could not be joined safely: ") + reason + ".");
+      prepared_continuation_.reset();
+      pending_global_goal_.reset();
+      return;
+    }
+
     if (global_job_.valid())
     {
       if (global_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready ||
@@ -589,9 +627,14 @@ namespace ego_planner
         {
           if (!request.via)
             activateGlobalReference(request, std::move(*result.route));
-          else if (!activateContinuation(request, std::move(*result.route)))
-            reportGoal(request.reported_goal, GoalStatus::REJECTED,
-                "Next waypoint could not be joined safely. " + planner_manager_->localPlanningFailure());
+          else
+          {
+            pending_global_goal_ = request;
+            prepared_continuation_ = std::move(result.route);
+            next_handoff_attempt_ = std::chrono::steady_clock::now();
+            handoff_attempts_ = 0;
+            return;
+          }
         }
         else
         {
@@ -1145,6 +1188,7 @@ namespace ego_planner
         global_cancel_->store(true);
     }
     pending_global_goal_.reset();
+    prepared_continuation_.reset();
     pending_swarm_publish_.reset();
     planner_manager_->local_data_.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
     if (exec_state_ != INIT)

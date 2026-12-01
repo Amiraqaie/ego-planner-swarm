@@ -108,6 +108,9 @@ namespace ego_planner
       std::optional<Eigen::Vector3d> via = std::nullopt;
     };
     std::optional<GlobalRequest> pending_global_goal_;
+    std::optional<GlobalTrajData> prepared_continuation_;
+    std::chrono::steady_clock::time_point next_handoff_attempt_;
+    unsigned int handoff_attempts_ = 0;
     struct GlobalResult
     {
       std::optional<GlobalTrajData> route;
