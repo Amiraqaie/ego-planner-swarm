@@ -535,6 +535,7 @@ namespace ego_planner
   {
     reportGoal(active_reported_goal_, stage, detail);
     active_reported_goal_.reset();
+    joined_waypoint_route_ = false;
     last_local_goal_status_.clear();
   }
 
@@ -793,6 +794,7 @@ namespace ego_planner
     }
     active_reported_goal_ = request.reported_goal;
     exact_global_goal_ = request.exact;
+    joined_waypoint_route_ = true;
     have_target_ = true;
     have_new_target_ = false;
     last_local_goal_status_.clear();
@@ -1567,6 +1569,21 @@ namespace ego_planner
     if (px4_offboard_.poll() || local_cancel_->load() || !have_target_ || !planner_manager_->global_data_.hasSmoothReference())
       return false;
     const auto offboard_generation = px4_offboard_.generation();
+    auto &manager = *planner_manager_;
+    auto &route = manager.global_data_;
+    auto &local = manager.local_data_;
+    std::optional<LocalTrajData> previous;
+    Eigen::Vector3d old_target, old_velocity;
+    if ((joined_waypoint_route_ || (pending_global_goal_ && pending_global_goal_->via)) &&
+        px4_offboard_.ready() && (exec_state_ == REPLAN_TRAJ || exec_state_ == EXEC_TRAJ) &&
+        local.start_time_.nanoseconds() != 0 &&
+        (rclcpp::Clock().now() - local.start_time_).seconds() < local.duration_)
+    {
+      previous = local;
+      old_target = local_target_pt_;
+      old_velocity = local_target_vel_;
+    }
+    const double progress = route.last_progress_time_;
     getLocalTarget();
 
     auto map = planner_manager_->grid_map_;
@@ -1574,6 +1591,14 @@ namespace ego_planner
     bool plan_and_refine_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
     map->setSearchCancellation(nullptr);
+    if (previous && (!plan_and_refine_success || !manager.prepareWaypointHandoff(*previous)))
+    {
+      local = std::move(*previous);
+      route.last_progress_time_ = progress;
+      local_target_pt_ = old_target;
+      local_target_vel_ = old_velocity;
+      plan_and_refine_success = false;
+    }
     if (px4_offboard_.poll() || local_cancel_->load())
       return false;
     have_new_target_ = false;

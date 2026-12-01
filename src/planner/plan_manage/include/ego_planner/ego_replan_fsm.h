@@ -126,6 +126,7 @@ namespace ego_planner
 
     using GoalPose = geometry_msgs::msg::PoseStamped;
     std::optional<GoalPose> waypoint_being_passed_;
+    bool joined_waypoint_route_ = false;
     void queueNextWaypoint(GoalPose::ConstSharedPtr goal);
     void cancelNextWaypoint();
     void updateWaypointPassage();
