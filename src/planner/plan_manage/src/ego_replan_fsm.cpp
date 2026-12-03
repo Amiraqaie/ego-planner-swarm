@@ -1285,6 +1285,9 @@ namespace ego_planner
   {
     auto &manager = *planner_manager_;
     const auto now = rclcpp::Clock().now();
+    // Normalize the predecessor start exactly as the trajectory server does
+    // after entry into Offboard.
+    previous.start_time_ = px4_offboard_.executionStart(previous.start_time_);
     const auto handoff = now + rclcpp::Duration::from_seconds(handoff_lead_time_);
     const double elapsed = (now - previous.start_time_).seconds();
     const double switch_elapsed = (handoff - previous.start_time_).seconds();
@@ -1344,6 +1347,19 @@ namespace ego_planner
   {
     if (!scheduled_previous_)
       return false;
+    auto &candidate = planner_manager_->local_data_;
+    const auto now = rclcpp::Clock().now();
+    // If activation already happened, use the new executing trajectory as
+    // predecessor for a newer goal instead of commanding an unnecessary hold.
+    if (scheduled_ack_id_ == candidate.traj_id_ && now >= candidate.start_time_)
+    {
+      scheduled_previous_.reset();
+      scheduled_ack_id_ = 0;
+      reportDiagnostic(active_reported_goal_, GoalStatus::TRAJECTORY_READY,
+          "[HANDOFF] Trajectory server confirmed activation, ID=" + std::to_string(candidate.traj_id_) + ".");
+      reportLocalGoal(GoalStatus::TRAJECTORY_READY, "Scheduled continuous trajectory is active.");
+      return false;
+    }
     bool superseded = false;
     {
       std::lock_guard<std::mutex> lock(goal_input_mutex_);
@@ -1354,21 +1370,10 @@ namespace ego_planner
       abortScheduledHandoff("newer goal or cancellation invalidated pending switch");
       return true;
     }
-    auto &candidate = planner_manager_->local_data_;
-    const auto now = rclcpp::Clock().now();
     if (scheduled_ack_id_ == -candidate.traj_id_ - 1)
     {
       abortScheduledHandoff("trajectory server rejected scheduled candidate");
       return true;
-    }
-    if (scheduled_ack_id_ == candidate.traj_id_ && now >= candidate.start_time_)
-    {
-      scheduled_previous_.reset();
-      scheduled_ack_id_ = 0;
-      reportDiagnostic(active_reported_goal_, GoalStatus::TRAJECTORY_READY,
-          "[HANDOFF] Trajectory server confirmed activation, ID=" + std::to_string(candidate.traj_id_) + ".");
-      reportLocalGoal(GoalStatus::TRAJECTORY_READY, "Scheduled continuous trajectory is active.");
-      return false;
     }
     if ((now - candidate.start_time_).seconds() > handoff_ack_timeout_)
       abortScheduledHandoff("activation acknowledgment timed out");
@@ -2450,7 +2455,11 @@ namespace ego_planner
     {
       handoff = predictHandoff(*previous);
       if (!handoff)
+      {
+        reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
+            "[HANDOFF] " + manager.localPlanningFailure());
         return false;
+      }
     }
     getLocalTarget();
 
