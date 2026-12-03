@@ -40,7 +40,7 @@ namespace ego_planner
         const Eigen::Vector3d &goal, bool exact, bool use_astar, std::string &failure,
         const std::function<void()> &on_fit,
         const std::optional<Eigen::Vector3d> &via = std::nullopt);
-    static constexpr double waypoint_tolerance = 0.35;
+    double waypoint_planning_tolerance_ = 0.25;
     bool prepareWaypointHandoff(const LocalTrajData &previous);
     static void evaluateLocalCommand(LocalTrajData &trajectory, const rclcpp::Time &time,
                                      Eigen::Vector3d &position, Eigen::Vector3d &velocity,

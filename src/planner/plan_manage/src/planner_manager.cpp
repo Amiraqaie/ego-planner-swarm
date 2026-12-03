@@ -8,7 +8,7 @@ namespace ego_planner
 {
   namespace
   {
-  std::optional<double> waypointTime(UniformBspline &spline, const Eigen::Vector3d &point)
+  std::optional<double> waypointTime(UniformBspline &spline, const Eigen::Vector3d &point, double tolerance)
   {
     const double duration = spline.getTimeSum();
     const double speed = spline.getDerivative().getMaxControlPointNorm();
@@ -19,7 +19,7 @@ namespace ego_planner
     for (int i = 0; i <= intervals; ++i)
     {
       const double t = duration * i / intervals;
-      if ((spline.evaluateDeBoorT(t) - point).norm() <= EGOPlannerManager::waypoint_tolerance)
+      if ((spline.evaluateDeBoorT(t) - point).norm() <= tolerance)
         return t;
     }
     return std::nullopt;
@@ -32,6 +32,9 @@ namespace ego_planner
 
   void EGOPlannerManager::initPlanModules(rclcpp::Node::SharedPtr &node, PlanningVisualization::Ptr vis)
   {
+    waypoint_planning_tolerance_ = node->declare_parameter("manager/waypoint_planning_tolerance", 0.25);
+    if (!std::isfinite(waypoint_planning_tolerance_) || waypoint_planning_tolerance_ <= 0.0)
+      throw std::invalid_argument("Invalid waypoint planning tolerance");
     node->declare_parameter("manager/max_vel", -1.0);
     node->declare_parameter("manager/max_acc", -1.0);
     node->declare_parameter("manager/max_jerk", -1.0);
@@ -535,7 +538,7 @@ namespace ego_planner
       return false;
     const auto &route = global_data_;
     if (route.via_waypoint_ && route.local_reference_end_ >= route.via_time_ &&
-        !waypointTime(pos, *route.via_waypoint_))
+        !waypointTime(pos, *route.via_waypoint_, waypoint_planning_tolerance_))
     {
       local_planning_failure_ = "Local spline would bypass the previous waypoint.";
       return false;
@@ -716,7 +719,7 @@ namespace ego_planner
     }
     const auto &route = global_data_;
     if (route.via_waypoint_ && route.local_reference_end_ >= route.via_time_ &&
-        !waypointTime(spline, *route.via_waypoint_))
+        !waypointTime(spline, *route.via_waypoint_, waypoint_planning_tolerance_))
     {
       local_planning_failure_ = "The handoff would bypass the previous waypoint.";
       return false;
@@ -930,7 +933,7 @@ namespace ego_planner
       return reject(reason);
     if (route.via_waypoint_)
     {
-      const auto crossing = waypointTime(spline, *route.via_waypoint_);
+      const auto crossing = waypointTime(spline, *route.via_waypoint_, waypoint_planning_tolerance_);
       if (!crossing)
         return reject("optimized spline cuts past the previous waypoint");
       route.via_time_ = *crossing;
@@ -1029,7 +1032,7 @@ namespace ego_planner
     route.global_duration_ = duration;
     if (route.via_waypoint_)
     {
-      const auto crossing = waypointTime(spline, *route.via_waypoint_);
+      const auto crossing = waypointTime(spline, *route.via_waypoint_, waypoint_planning_tolerance_);
       if (!crossing)
       {
         failure = "fallback spline bypasses the previous waypoint";
@@ -1298,7 +1301,7 @@ namespace ego_planner
         else
           reached = false;
       }
-      if (path.size() >= 2 && (reached || (!exact && (path.back() - start).norm() >= 0.5)))
+      if (path.size() >= 2 && (reached || (!via && !exact && (path.back() - start).norm() >= 0.5)))
       {
         const vector<Eigen::Vector3d> waypoints(path.begin() + 1, path.end());
         failure = "A* route could not be prepared for spline fitting";

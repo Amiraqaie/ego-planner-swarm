@@ -7,6 +7,8 @@
 #include <thread>
 #include "ego_planner_interfaces/msg/goal_status.hpp"
 #include <optional>
+#include <deque>
+#include <limits>
 #include "ego_planner/px4_offboard.h"
 #include <Eigen/Eigen>
 #include <algorithm>
@@ -130,6 +132,18 @@ namespace ego_planner
     using GoalPose = geometry_msgs::msg::PoseStamped;
     std::optional<GoalPose> waypoint_being_passed_;
     bool joined_waypoint_route_ = false;
+    std::deque<GoalPose> waypoint_queue_;
+    int max_pending_waypoints_ = 20;
+    double waypoint_passage_tolerance_ = 0.45;
+    double waypoint_miss_progress_ = 0.45;
+    std::optional<Eigen::Vector3d> passage_previous_odom_;
+    double passage_min_distance_ = std::numeric_limits<double>::infinity();
+    double passage_projection_time_ = 0.0;
+    bool passage_projection_initialized_ = false;
+    void dispatchNextWaypoint();
+    void clearWaypointQueue(const std::string &reason);
+    void resolveWaypointPassage(bool reached, const std::string &detail);
+    void resetPassageTracking();
     void queueNextWaypoint(GoalPose::ConstSharedPtr goal);
     void cancelNextWaypoint();
     void updateWaypointPassage();
