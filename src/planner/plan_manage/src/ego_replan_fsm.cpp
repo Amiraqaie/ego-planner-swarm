@@ -919,6 +919,8 @@ namespace ego_planner
     end_vel_.setZero();
     have_target_ = true;
     have_new_target_ = true;
+    if (!request.reroute && request.reported_goal)
+      have_trigger_ = true;
 
     RCLCPP_INFO(node_->get_logger(), "Validated global B-spline accepted for (%.3f, %.3f, %.3f)",
                 end_pt_.x(), end_pt_.y(), end_pt_.z());
@@ -1168,6 +1170,7 @@ namespace ego_planner
     odom_orient_.z() = msg->pose.pose.orientation.z;
 
     have_odom_ = true;
+    latest_odom_received_ = std::chrono::steady_clock::now();
     recordWaypointOdometry();
   }
 
@@ -1594,7 +1597,9 @@ namespace ego_planner
                   std::to_string(passage_min_distance_) + " m; continuing mission without recovery.");
             const bool more_waypoints = !waypoint_queue_.empty() ||
                 (pending_global_goal_ && pending_global_goal_->via && !pending_global_goal_->reroute);
-            const double arrival_distance = have_odom_ && odom_pos_.allFinite() ?
+            const bool fresh_odom = have_odom_ && latest_odom_received_ &&
+                std::chrono::steady_clock::now() - *latest_odom_received_ <= std::chrono::milliseconds(500);
+            const double arrival_distance = fresh_odom && odom_pos_.allFinite() ?
                 (odom_pos_ - end_pt_).norm() : std::numeric_limits<double>::infinity();
             if (active_reported_goal_ && arrival_distance > waypoint_passage_tolerance_)
             {

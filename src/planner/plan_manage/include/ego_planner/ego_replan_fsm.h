@@ -140,6 +140,7 @@ namespace ego_planner
     std::optional<std::chrono::steady_clock::time_point> passage_odom_received_;
     std::optional<std::chrono::steady_clock::time_point> final_arrival_wait_;
     double final_arrival_timeout_ = 6.0;
+    std::optional<std::chrono::steady_clock::time_point> latest_odom_received_;
     double passage_min_distance_ = std::numeric_limits<double>::infinity();
     double passage_projection_time_ = 0.0;
     bool passage_projection_initialized_ = false;
