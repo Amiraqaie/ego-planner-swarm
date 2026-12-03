@@ -137,6 +137,9 @@ namespace ego_planner
     double waypoint_passage_tolerance_ = 0.45;
     double waypoint_miss_progress_ = 0.45;
     std::optional<Eigen::Vector3d> passage_previous_odom_;
+    std::optional<std::chrono::steady_clock::time_point> passage_odom_received_;
+    std::optional<std::chrono::steady_clock::time_point> final_arrival_wait_;
+    double final_arrival_timeout_ = 6.0;
     double passage_min_distance_ = std::numeric_limits<double>::infinity();
     double passage_projection_time_ = 0.0;
     bool passage_projection_initialized_ = false;
@@ -144,6 +147,9 @@ namespace ego_planner
     void clearWaypointQueue(const std::string &reason);
     void resolveWaypointPassage(bool reached, const std::string &detail);
     void resetPassageTracking();
+    void recordWaypointOdometry();
+    bool canRerouteMission() const;
+    void requestWaypointAwareReroute();
     void queueNextWaypoint(GoalPose::ConstSharedPtr goal);
     void cancelNextWaypoint();
     void updateWaypointPassage();

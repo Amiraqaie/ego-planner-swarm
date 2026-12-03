@@ -1,6 +1,7 @@
 
 #include <ego_planner/ego_replan_fsm.h>
 #include <limits>
+#include <stdexcept>
 
 namespace ego_planner
 {
@@ -69,10 +70,12 @@ namespace ego_planner
     waypoint_passage_tolerance_ = node_->declare_parameter("fsm/waypoint_passage_tolerance", 0.45);
     waypoint_miss_progress_ = node_->declare_parameter("fsm/waypoint_miss_progress", 0.45);
     max_pending_waypoints_ = node_->declare_parameter("fsm/max_pending_waypoints", 20);
+    final_arrival_timeout_ = node_->declare_parameter("fsm/final_arrival_timeout", 6.0);
     if (!std::isfinite(waypoint_passage_tolerance_) ||
         waypoint_passage_tolerance_ < planner_manager_->waypoint_planning_tolerance_ ||
         !std::isfinite(waypoint_miss_progress_) || waypoint_miss_progress_ <= 0.0 ||
-        max_pending_waypoints_ < 1)
+        max_pending_waypoints_ < 1 || !std::isfinite(final_arrival_timeout_) ||
+        final_arrival_timeout_ <= 0.0)
       throw std::invalid_argument("Invalid waypoint passage or queue parameters");
 
     planner_manager_->deliverTrajToOptimizer(); // store trajectories
@@ -450,10 +453,16 @@ namespace ego_planner
     }
     if (!active_reported_goal_ || !have_target_ || !px4_offboard_.ready())
     {
-      reportGoal(*goal, GoalStatus::REJECTED, "No active mission or PX4 Offboard is not ready.");
+      const char *reason = !px4_offboard_.ready() ? "PX4 Offboard is not ready." :
+          !have_target_ ? "No active flight target." : "No active reported goal.";
+      reportGoal(*goal, GoalStatus::REJECTED, reason);
+      RCLCPP_WARN(node_->get_logger(), "Next waypoint rejected: %s FSM=%d queue=%zu",
+                  reason, static_cast<int>(exec_state_), waypoint_queue_.size());
       return;
     }
-    if (waypoint_queue_.size() >= static_cast<size_t>(max_pending_waypoints_))
+    const size_t preparing = pending_global_goal_ && pending_global_goal_->via &&
+        !pending_global_goal_->reroute ? 1 : 0;
+    if (waypoint_queue_.size() + preparing >= static_cast<size_t>(max_pending_waypoints_))
     {
       reportGoal(*goal, GoalStatus::REJECTED, "Waypoint queue is full.");
       return;
@@ -528,6 +537,7 @@ namespace ego_planner
   void EGOReplanFSM::resetPassageTracking()
   {
     passage_previous_odom_.reset();
+    passage_odom_received_.reset();
     passage_min_distance_ = std::numeric_limits<double>::infinity();
     passage_projection_time_ = 0.0;
     passage_projection_initialized_ = false;
@@ -553,14 +563,20 @@ namespace ego_planner
     }
   }
 
-  void EGOReplanFSM::updateWaypointPassage()
+  void EGOReplanFSM::recordWaypointOdometry()
   {
-    auto &route = planner_manager_->global_data_;
-    const auto &via = route.via_waypoint_;
+    const auto &via = planner_manager_->global_data_.via_waypoint_;
     if (!via || !have_odom_ || !odom_pos_.allFinite() || !px4_offboard_.ready())
+    {
+      passage_previous_odom_.reset();
+      passage_odom_received_.reset();
       return;
+    }
+    const auto now = std::chrono::steady_clock::now();
     double distance = (odom_pos_ - *via).norm();
-    if (passage_previous_odom_)
+    // Reject interpolation across stale measurements or discontinuous odometry.
+    if (passage_previous_odom_ && passage_odom_received_ &&
+        now - *passage_odom_received_ <= std::chrono::milliseconds(500))
     {
       const Eigen::Vector3d delta = odom_pos_ - *passage_previous_odom_;
       if (delta.squaredNorm() > 1e-10 && delta.norm() <= 1.0)
@@ -570,12 +586,25 @@ namespace ego_planner
       }
     }
     passage_previous_odom_ = odom_pos_;
+    passage_odom_received_ = now;
     passage_min_distance_ = std::min(passage_min_distance_, distance);
+  }
+
+  void EGOReplanFSM::updateWaypointPassage()
+  {
+    auto &route = planner_manager_->global_data_;
+    const auto &via = route.via_waypoint_;
+    if (!via || !have_odom_ || !odom_pos_.allFinite() || !px4_offboard_.ready())
+      return;
     if (passage_min_distance_ <= waypoint_passage_tolerance_)
     {
       resolveWaypointPassage(true, "Odometry confirmed passage through this waypoint.");
       return;
     }
+    if (!passage_odom_received_ ||
+        std::chrono::steady_clock::now() - *passage_odom_received_ > std::chrono::milliseconds(500))
+      return;
+    const double distance = (odom_pos_ - *via).norm();
 
     // Project measured odometry locally onto the ordered reference, not the
     // straight start-to-goal chord and not the local target's lookahead.
@@ -670,6 +699,7 @@ namespace ego_planner
     reportGoal(active_reported_goal_, stage, detail);
     active_reported_goal_.reset();
     joined_waypoint_route_ = false;
+    final_arrival_wait_.reset();
     last_local_goal_status_.clear();
     if (stage == GoalStatus::REJECTED || stage == GoalStatus::CANCELED)
     {
@@ -679,6 +709,32 @@ namespace ego_planner
       planner_manager_->global_data_.via_waypoint_.reset();
       resetPassageTracking();
     }
+  }
+
+  bool EGOReplanFSM::canRerouteMission() const
+  {
+    return !pending_global_goal_ ||
+        (pending_global_goal_->via && !pending_global_goal_->reroute);
+  }
+
+  void EGOReplanFSM::requestWaypointAwareReroute()
+  {
+    if (!canRerouteMission())
+      return;
+    if (pending_global_goal_)
+    {
+      // Safety rerouting takes priority over an optional continuation.
+      // Keep that future waypoint in FIFO order instead of canceling it.
+      if (pending_global_goal_->reported_goal)
+      {
+        waypoint_queue_.push_front(*pending_global_goal_->reported_goal);
+        reportGoal(pending_global_goal_->reported_goal, GoalStatus::QUEUED,
+                   "Waypoint remains queued while EGO reroutes the active segment.");
+      }
+      pending_global_goal_.reset();
+    }
+    requestGlobalReference({end_pt_, false, exact_global_goal_, true, active_reported_goal_,
+                            planner_manager_->global_data_.via_waypoint_});
   }
 
   void EGOReplanFSM::requestGlobalReference(GlobalRequest request)
@@ -852,6 +908,7 @@ namespace ego_planner
 
     auto &reference = planner_manager_->global_data_;
     reference = std::move(route);
+    final_arrival_wait_.reset();
     if (request.reroute && reference.via_waypoint_)
     {
       passage_projection_time_ = 0.0;
@@ -976,7 +1033,8 @@ namespace ego_planner
     }
 
     resetPassageTracking();
-    passage_previous_odom_ = odom_pos_;
+    recordWaypointOdometry();
+    final_arrival_wait_.reset();
     waypoint_being_passed_ = std::move(active_reported_goal_);
     if (passed)
     {
@@ -1110,6 +1168,7 @@ namespace ego_planner
     odom_orient_.z() = msg->pose.pose.orientation.z;
 
     have_odom_ = true;
+    recordWaypointOdometry();
   }
 
   void EGOReplanFSM::BroadcastBsplineCallback(const std::shared_ptr<const traj_utils::msg::Bspline> &msg)
@@ -1458,14 +1517,13 @@ namespace ego_planner
         reportLocalGoal(GoalStatus::LOCAL_RETRY, planner_manager_->localPlanningFailure());
         static rclcpp::Time last_route_time(0, 0, RCL_SYSTEM_TIME);
         const rclcpp::Time now_t = rclcpp::Clock().now();
-        if (!pending_global_goal_ && use_astar_global_ &&
+        if (canRerouteMission() && use_astar_global_ &&
             planner_manager_->grid_map_->useFreeSpaceOnly() &&
             continously_called_times_ % 5 == 0 &&
             (now_t - last_route_time).seconds() > 1.0)
         {
           last_route_time = now_t;
-          requestGlobalReference({end_pt_, false, exact_global_goal_, true, active_reported_goal_,
-                                  planner_manager_->global_data_.via_waypoint_});
+          requestWaypointAwareReroute();
         }
 
         if (!pending_global_goal_ && continously_called_times_ > 200)   // give up instead of retrying forever
@@ -1499,15 +1557,14 @@ namespace ego_planner
       }
 
       static int blk_cnt = 0;
-      if (!pending_global_goal_ && use_astar_global_ &&
+      if (canRerouteMission() && use_astar_global_ &&
           planner_manager_->grid_map_->useFreeSpaceOnly() && ++blk_cnt >= 50)
       {
         blk_cnt = 0;
         if (globalPathBlocked())
         {
           RCLCPP_WARN(node_->get_logger(), "Global path blocked, re-routing");
-          requestGlobalReference({end_pt_, false, exact_global_goal_, true, active_reported_goal_,
-                                  planner_manager_->global_data_.via_waypoint_});
+          requestWaypointAwareReroute();
         }
       }
       /* determine if need to replan */
@@ -1535,7 +1592,35 @@ namespace ego_planner
             if (planner_manager_->global_data_.via_waypoint_)
               resolveWaypointPassage(false, "MISSED intermediate waypoint: closest measured distance " +
                   std::to_string(passage_min_distance_) + " m; continuing mission without recovery.");
-            finishReportedGoal(GoalStatus::REACHED, "Final local trajectory completed.");
+            const bool more_waypoints = !waypoint_queue_.empty() ||
+                (pending_global_goal_ && pending_global_goal_->via && !pending_global_goal_->reroute);
+            const double arrival_distance = have_odom_ && odom_pos_.allFinite() ?
+                (odom_pos_ - end_pt_).norm() : std::numeric_limits<double>::infinity();
+            if (active_reported_goal_ && arrival_distance > waypoint_passage_tolerance_)
+            {
+              if (more_waypoints)
+              {
+                const std::string warning = "MISSED intermediate waypoint: final segment odometry distance " +
+                    std::to_string(arrival_distance) + " m; continuing mission without recovery.";
+                RCLCPP_WARN(node_->get_logger(), "%s", warning.c_str());
+                reportGoal(active_reported_goal_, GoalStatus::CANCELED, warning);
+                active_reported_goal_.reset();
+                joined_waypoint_route_ = false;
+                last_local_goal_status_.clear();
+                final_arrival_wait_.reset();
+              }
+              else
+              {
+                const auto now = std::chrono::steady_clock::now();
+                if (!final_arrival_wait_)
+                  final_arrival_wait_ = now;
+                if (std::chrono::duration<double>(now - *final_arrival_wait_).count() < final_arrival_timeout_)
+                  goto force_return;
+                finishReportedGoal(GoalStatus::REJECTED, "Final trajectory ended, but odometry did not confirm arrival.");
+              }
+            }
+            else
+              finishReportedGoal(GoalStatus::REACHED, "Odometry confirmed arrival at the destination.");
           }
           have_target_ = false;
           have_trigger_ = false;

@@ -16,13 +16,19 @@ namespace ego_planner
     if (!std::isfinite(count) || count < 0.0 || count > 8192)
       return std::nullopt;
     const int intervals = std::max(1, static_cast<int>(count));
+    double best_distance = std::numeric_limits<double>::infinity();
+    double best_time = 0.0;
     for (int i = 0; i <= intervals; ++i)
     {
       const double t = duration * i / intervals;
-      if ((spline.evaluateDeBoorT(t) - point).norm() <= tolerance)
-        return t;
+      const double distance = (spline.evaluateDeBoorT(t) - point).norm();
+      if (distance < best_distance)
+      {
+        best_distance = distance;
+        best_time = t;
+      }
     }
-    return std::nullopt;
+    return best_distance <= tolerance ? std::optional<double>(best_time) : std::nullopt;
   }
   }
 
