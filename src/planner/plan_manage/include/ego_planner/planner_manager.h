@@ -51,7 +51,8 @@ namespace ego_planner
                                      Eigen::Vector3d &position, Eigen::Vector3d &velocity,
                                      Eigen::Vector3d &acceleration);
     const std::string &localPlanningFailure() const { return local_planning_failure_; }
-    void resetLocalDiagnostics() { local_diagnostics_.clear(); }
+    void resetLocalDiagnostics() { local_diagnostics_.clear(); local_planning_failure_.clear(); }
+    void setLocalPlanningFailure(const std::string &reason) { local_planning_failure_ = reason; }
     const std::vector<std::string> &localDiagnostics() const { return local_diagnostics_; }
     const std::vector<std::string> &globalDiagnostics() const { return global_diagnostics_; }
     bool validateGlobalReference(GlobalTrajData &route, const char **reason);

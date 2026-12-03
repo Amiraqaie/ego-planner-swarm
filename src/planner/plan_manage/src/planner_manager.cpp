@@ -246,7 +246,7 @@ namespace ego_planner
     rclcpp::Duration t_init(0, 0), t_opt(0, 0), t_refine(0, 0);
 
     // STEP 1: INIT. Leave room for acceleration and velocity limits.
-    double ts = localKnotInterval() * knot_scale;
+    double ts = localKnotInterval();
     vector<Eigen::Vector3d> point_set, start_end_derivatives;
     static bool flag_first_call = true, flag_force_polynomial = false;
     bool flag_regenerate = false;
@@ -407,6 +407,7 @@ namespace ego_planner
       note(route_seed ? "Random polynomial requested, but global geometry supplied the seed." :
                         "Using randomized polynomial initialization.");
     Eigen::MatrixXd ctrl_pts, ctrl_pts_temp;
+    ts *= knot_scale;
     UniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
     if (ctrl_pts.rows() != 3 || ctrl_pts.cols() < 7 || !ctrl_pts.allFinite() ||
         !std::isfinite(ts) || ts <= 0.0)
@@ -1604,12 +1605,22 @@ namespace ego_planner
   bool EGOPlannerManager::refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points,
                                         const Eigen::Vector3d &start_position)
   {
-    double t_inc;
-
-    Eigen::MatrixXd ctrl_pts; // = traj.getControlPoint()
+    Eigen::MatrixXd ctrl_pts;
 
     // std::cout << "ratio: " << ratio << std::endl;
-    reparamBspline(traj, start_end_derivative, ratio, ctrl_pts, ts, t_inc);
+    // Uniform retiming followed by a fresh fit. Preserve the exact
+    // initial P/V/A, and keep the original candidate endpoint.
+    const double old_duration = traj.getTimeSum();
+    const int spans = static_cast<int>(traj.getControlPoint().cols()) - 3;
+    if (spans < 4 || !std::isfinite(ratio) || ratio <= 1.0)
+      return false;
+    const Eigen::Vector3d end_position = traj.evaluateDeBoorT(old_duration);
+    vector<Eigen::Vector3d> samples;
+    samples.reserve(spans + 1);
+    for (int i = 0; i <= spans; ++i)
+      samples.push_back(traj.evaluateDeBoorT(old_duration * i / spans));
+    ts = old_duration * ratio / spans;
+    UniformBspline::parameterizeToBspline(ts, samples, start_end_derivative, ctrl_pts);
     if (ctrl_pts.rows() != 3 || ctrl_pts.cols() < 7 || !ctrl_pts.allFinite() ||
         !std::isfinite(ts) || ts <= 0.0)
       return false;
@@ -1617,6 +1628,8 @@ namespace ego_planner
     // Reconstruct P,V,A before refinement, never after the solver.
     fixBoundary(ctrl_pts, ts, start_position, start_end_derivative[0],
                 start_end_derivative[2], false);
+    fixBoundary(ctrl_pts, ts, end_position, start_end_derivative[1],
+                start_end_derivative[3], true);
 
     auto *optimizer = bspline_optimizer_.get();
     traj = UniformBspline(ctrl_pts, 3, ts);

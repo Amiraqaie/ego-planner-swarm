@@ -6,6 +6,10 @@ int64 traj_id
 int64 goal_reference_traj_id
 builtin_interfaces/Time start_time
 
+# True only for a buffered, future-dated continuous switch.
+bool scheduled_handoff
+int64 predecessor_traj_id
+
 float64[] knots
 geometry_msgs/Point[] pos_pts
 

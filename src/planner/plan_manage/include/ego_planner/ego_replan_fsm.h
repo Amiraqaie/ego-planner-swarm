@@ -34,6 +34,7 @@
 #include "traj_utils/planning_visualization.h"
 #include <future>
 #include <std_msgs/msg/int32.hpp>
+#include <std_msgs/msg/int64.hpp>
 
 using std::vector;
 
@@ -115,6 +116,21 @@ namespace ego_planner
     std::optional<GlobalTrajData> prepared_continuation_;
     std::chrono::steady_clock::time_point next_handoff_attempt_;
     unsigned int handoff_attempts_ = 0;
+    bool scheduled_handoff_enabled_ = false;
+    double handoff_lead_time_ = 0.30;
+    double handoff_min_publish_lead_ = 0.05;
+    double handoff_ack_timeout_ = 0.20;
+    double handoff_validation_budget_ms_ = 20.0;
+    double handoff_retime_scale_ = 1.20;
+    int handoff_max_attempts_ = 5;
+    int handoff_retry_interval_ms_ = 150;
+    std::optional<LocalTrajData> scheduled_previous_;
+    int64_t scheduled_ack_id_ = 0;
+    rclcpp::Subscription<std_msgs::msg::Int64>::SharedPtr handoff_ack_sub_;
+    std::optional<rclcpp::Time> predictHandoff(LocalTrajData &previous);
+    bool validateScheduledCandidate(LocalTrajData &previous, const rclcpp::Time &handoff);
+    bool waitScheduledHandoff();
+    void abortScheduledHandoff(const std::string &reason);
     std::chrono::steady_clock::time_point replacement_stop_deadline_;
     void fallbackReplacement(GlobalRequest request, const std::string &reason);
     struct GlobalResult
