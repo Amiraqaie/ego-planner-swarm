@@ -67,12 +67,13 @@ namespace ego_planner
     planner_manager_.reset(new EGOPlannerManager);
 
     planner_manager_->initPlanModules(node_, visualization_);
+    min_waypoint_separation_ = node_->declare_parameter("fsm/min_waypoint_separation", 0.25);
     waypoint_passage_tolerance_ = node_->declare_parameter("fsm/waypoint_passage_tolerance", 0.45);
     waypoint_miss_progress_ = node_->declare_parameter("fsm/waypoint_miss_progress", 0.45);
     max_pending_waypoints_ = node_->declare_parameter("fsm/max_pending_waypoints", 20);
     final_arrival_timeout_ = node_->declare_parameter("fsm/final_arrival_timeout", 6.0);
-    if (!std::isfinite(waypoint_passage_tolerance_) ||
-        waypoint_passage_tolerance_ < planner_manager_->waypoint_planning_tolerance_ ||
+    if (!std::isfinite(min_waypoint_separation_) || min_waypoint_separation_ <= 0.0 ||
+        !std::isfinite(waypoint_passage_tolerance_) || waypoint_passage_tolerance_ <= 0.0 ||
         !std::isfinite(waypoint_miss_progress_) || waypoint_miss_progress_ <= 0.0 ||
         max_pending_waypoints_ < 1 || !std::isfinite(final_arrival_timeout_) ||
         final_arrival_timeout_ <= 0.0)
@@ -445,7 +446,7 @@ namespace ego_planner
       const auto &p = goal.pose.position;
       const Eigen::Vector3d position(p.x, p.y, p.z);
       if (goal.header.frame_id != "map" || !position.allFinite() ||
-          (previous && (position - *previous).norm() < planner_manager_->waypoint_planning_tolerance_))
+          (previous && (position - *previous).norm() < min_waypoint_separation_))
       {
         reject("Route contains an invalid pose or adjacent waypoints that are too close.");
         return;
@@ -539,7 +540,7 @@ namespace ego_planner
     }
     else if (pending_global_goal_ && !pending_global_goal_->reroute)
       previous = pending_global_goal_->goal;
-    if ((target - previous).norm() < planner_manager_->waypoint_planning_tolerance_)
+    if ((target - previous).norm() < min_waypoint_separation_)
     {
       reportGoal(*goal, GoalStatus::REJECTED, "Next waypoint is too close to the preceding waypoint.");
       return;

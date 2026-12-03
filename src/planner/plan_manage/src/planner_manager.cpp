@@ -38,9 +38,6 @@ namespace ego_planner
 
   void EGOPlannerManager::initPlanModules(rclcpp::Node::SharedPtr &node, PlanningVisualization::Ptr vis)
   {
-    waypoint_planning_tolerance_ = node->declare_parameter("manager/waypoint_planning_tolerance", 0.25);
-    if (!std::isfinite(waypoint_planning_tolerance_) || waypoint_planning_tolerance_ <= 0.0)
-      throw std::invalid_argument("Invalid waypoint planning tolerance");
     node->declare_parameter("manager/max_vel", -1.0);
     node->declare_parameter("manager/max_acc", -1.0);
     node->declare_parameter("manager/max_jerk", -1.0);
