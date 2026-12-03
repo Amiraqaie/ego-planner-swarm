@@ -113,6 +113,9 @@ namespace ego_planner
     global_spline_turn_weight_ = node->declare_parameter("manager/global_spline_turn_weight", 1.0);
     global_spline_retime_retries_ = node->declare_parameter("manager/global_spline_retime_retries", 2);
     global_spline_budget_ms_ = node->declare_parameter("manager/global_spline_budget_ms", 15);
+    local_refine_retime_retries_ = node->declare_parameter("manager/local_refine_retime_retries", 2);
+    if (local_refine_retime_retries_ < 0 || local_refine_retime_retries_ > 5)
+      throw std::invalid_argument("manager/local_refine_retime_retries must be in [0,5]");
     if (!std::isfinite(global_spline_sample_spacing_) || global_spline_sample_spacing_ <= 0.0 ||
         global_spline_max_samples_ < 7 || global_spline_max_samples_ > 256 ||
         !std::isfinite(global_spline_turn_weight_) || global_spline_turn_weight_ < 0.0 || global_spline_turn_weight_ > 10.0 ||
