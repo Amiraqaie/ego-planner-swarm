@@ -185,6 +185,9 @@ namespace ego_planner
       waypoint_3d_sub_ = node_->create_subscription<GoalPose>(
           goal_3d_topic, 1, std::bind(&EGOReplanFSM::enqueueGoal, this, std::placeholders::_1),
           goal_options);
+      route_sub_ = node_->create_subscription<nav_msgs::msg::Path>(
+          "/ego/route", 1, std::bind(&EGOReplanFSM::enqueueRoute, this, std::placeholders::_1),
+          goal_options);
       next_waypoint_sub_ = node_->create_subscription<GoalPose>(
           "/ego/next_waypoint", 1,
           [this](GoalPose::ConstSharedPtr goal) { queueNextWaypoint(std::move(goal)); });
@@ -409,8 +412,56 @@ namespace ego_planner
     std::lock_guard<std::mutex> lock(goal_input_mutex_);
     if (newest_goal_)
       reportGoal(*newest_goal_, GoalStatus::CANCELED, "Replaced by a newer goal.");
+    for (const auto &queued : newest_route_tail_)
+      reportGoal(queued, GoalStatus::CANCELED, "Replaced by a newer goal.");
+    newest_route_tail_.clear();
     reportGoal(*goal, GoalStatus::QUEUED, "Goal received. Preparing to check a safe route.");
     newest_goal_ = std::move(goal);
+    local_cancel_->store(true);
+    if (global_cancel_)
+      global_cancel_->store(true);
+  }
+
+  void EGOReplanFSM::enqueueRoute(nav_msgs::msg::Path::ConstSharedPtr route)
+  {
+    if (route->poses.empty())
+    {
+      RCLCPP_WARN(node_->get_logger(), "Empty route ignored.");
+      return;
+    }
+    const auto reject = [&](const std::string &reason) {
+      for (const auto &goal : route->poses)
+        reportGoal(goal, GoalStatus::REJECTED, reason);
+    };
+    if (route->header.frame_id != "map" ||
+        route->poses.size() - 1 > static_cast<size_t>(max_pending_waypoints_))
+    {
+      reject("Route must use map frame and fit within EGO's waypoint queue limit.");
+      return;
+    }
+    std::optional<Eigen::Vector3d> previous;
+    for (const auto &goal : route->poses)
+    {
+      const auto &p = goal.pose.position;
+      const Eigen::Vector3d position(p.x, p.y, p.z);
+      if (goal.header.frame_id != "map" || !position.allFinite() ||
+          (previous && (position - *previous).norm() < planner_manager_->waypoint_planning_tolerance_))
+      {
+        reject("Route contains an invalid pose or adjacent waypoints that are too close.");
+        return;
+      }
+      previous = position;
+    }
+    std::lock_guard<std::mutex> lock(goal_input_mutex_);
+    if (newest_goal_)
+      reportGoal(*newest_goal_, GoalStatus::CANCELED, "Replaced by a newer route.");
+    for (const auto &goal : newest_route_tail_)
+      reportGoal(goal, GoalStatus::CANCELED, "Replaced by a newer route.");
+    newest_goal_ = std::make_shared<GoalPose>(route->poses.front());
+    newest_route_tail_.assign(route->poses.begin() + 1, route->poses.end());
+    reportGoal(*newest_goal_, GoalStatus::QUEUED, "Route received. Preparing the first waypoint.");
+    for (const auto &goal : newest_route_tail_)
+      reportGoal(goal, GoalStatus::QUEUED, "Waypoint stored in the mission queue.");
     local_cancel_->store(true);
     if (global_cancel_)
       global_cancel_->store(true);
@@ -419,11 +470,15 @@ namespace ego_planner
   void EGOReplanFSM::processLatestGoal()
   {
     GoalPose::ConstSharedPtr goal;
+    std::deque<GoalPose> tail;
     {
       std::lock_guard<std::mutex> lock(goal_input_mutex_);
       goal = std::exchange(newest_goal_, nullptr);
       if (goal)
+      {
+        tail.swap(newest_route_tail_);
         local_cancel_->store(false);
+      }
     }
     if (goal)
     {
@@ -438,6 +493,13 @@ namespace ego_planner
       prepared_continuation_.reset();
       global_job_superseded_ = global_job_.valid();
       waypointCallback(goal, true);
+      // Do not install the tail if the primary goal was rejected at intake.
+      if ((pending_global_goal_ && pending_global_goal_->reported_goal == std::optional<GoalPose>(*goal)) ||
+          active_reported_goal_ == std::optional<GoalPose>(*goal))
+        waypoint_queue_.swap(tail);
+      else
+        for (const auto &queued : tail)
+          reportGoal(queued, GoalStatus::CANCELED, "Route's first waypoint was rejected.");
     }
   }
 
@@ -451,7 +513,9 @@ namespace ego_planner
       reportGoal(*goal, GoalStatus::REJECTED, "Send a finite next waypoint in the map frame.");
       return;
     }
-    if (!active_reported_goal_ || !have_target_ || !px4_offboard_.ready())
+    const bool starting = pending_global_goal_ && !pending_global_goal_->reroute &&
+        !pending_global_goal_->via && pending_global_goal_->reported_goal;
+    if ((!starting && (!active_reported_goal_ || !have_target_)) || !px4_offboard_.ready())
     {
       const char *reason = !px4_offboard_.ready() ? "PX4 Offboard is not ready." :
           !have_target_ ? "No active flight target." : "No active reported goal.";
@@ -473,7 +537,7 @@ namespace ego_planner
       const auto &q = waypoint_queue_.back().pose.position;
       previous = Eigen::Vector3d(q.x, q.y, q.z);
     }
-    else if (pending_global_goal_ && pending_global_goal_->via && !pending_global_goal_->reroute)
+    else if (pending_global_goal_ && !pending_global_goal_->reroute)
       previous = pending_global_goal_->goal;
     if ((target - previous).norm() < planner_manager_->waypoint_planning_tolerance_)
     {
@@ -501,7 +565,11 @@ namespace ego_planner
     const bool running = have_target_ && active_reported_goal_ &&
         (exec_state_ == EXEC_TRAJ || exec_state_ == REPLAN_TRAJ);
     const bool idle = !have_target_ && exec_state_ == WAIT_TARGET;
-    if (!running && !idle)
+    if ((!running && !idle) || (running && defer_continuation_until_arrival_))
+      return;
+    if (idle)
+      defer_continuation_until_arrival_ = false;
+    if (local_cancel_->load())
       return;
     const auto goal = waypoint_queue_.front();
     waypoint_queue_.pop_front();
@@ -518,11 +586,33 @@ namespace ego_planner
     for (const auto &goal : waypoint_queue_)
       reportGoal(goal, GoalStatus::CANCELED, reason);
     waypoint_queue_.clear();
+    defer_continuation_until_arrival_ = false;
+  }
+
+  void EGOReplanFSM::deferContinuation(const GlobalRequest &request, const std::string &reason)
+  {
+    if (!request.reported_goal || !have_target_ || !active_reported_goal_ ||
+        !px4_offboard_.ready() || local_cancel_->load())
+    {
+      reportGoal(request.reported_goal, GoalStatus::CANCELED, "Continuation canceled: " + reason);
+      return;
+    }
+    waypoint_queue_.push_front(*request.reported_goal);
+    defer_continuation_until_arrival_ = true;
+    reportGoal(request.reported_goal, GoalStatus::LOCAL_RETRY,
+               "Continuous join failed: " + reason + ". Waypoint retained; EGO will plan it separately after the current segment.");
+    RCLCPP_WARN(node_->get_logger(), "Waypoint retained for standalone planning: %s", reason.c_str());
   }
 
   void EGOReplanFSM::cancelNextWaypoint()
   {
     clearWaypointQueue("Queued waypoint canceled.");
+    {
+      std::lock_guard<std::mutex> lock(goal_input_mutex_);
+      for (const auto &queued : newest_route_tail_)
+        reportGoal(queued, GoalStatus::CANCELED, "Queued waypoint canceled.");
+      newest_route_tail_.clear();
+    }
     if (!pending_global_goal_ || !pending_global_goal_->via || pending_global_goal_->reroute)
       return;
     reportGoal(pending_global_goal_->reported_goal, GoalStatus::CANCELED, "Queued waypoint canceled.");
@@ -774,7 +864,11 @@ namespace ego_planner
         // A safe route can fail to join at one instant, for example when the
         // current spline is near its acceleration limit. Reuse the route and
         // solve from a new execution state while the original spline runs.
-        if (prepared_continuation_ && ++handoff_attempts_ < 5)
+        if (!prepared_continuation_)
+          return;  // Offboard loss may have cleared the request.
+        RCLCPP_WARN(node_->get_logger(), "Waypoint join attempt %u failed: %s",
+                    handoff_attempts_ + 1, planner_manager_->localPlanningFailure().c_str());
+        if (++handoff_attempts_ < 5)
         {
           if (handoff_attempts_ == 1)
             reportGoal(request.reported_goal, GoalStatus::LOCAL_RETRY,
@@ -784,10 +878,10 @@ namespace ego_planner
         }
         reason = "no continuous local join passed validation";
       }
-      reportGoal(request.reported_goal, GoalStatus::REJECTED,
-          std::string("Next waypoint could not be joined safely: ") + reason + ".");
+      const std::string failure = std::string(reason) + "; " + planner_manager_->localPlanningFailure();
       prepared_continuation_.reset();
       pending_global_goal_.reset();
+      deferContinuation(request, failure);
       return;
     }
 
@@ -834,9 +928,16 @@ namespace ego_planner
         }
         else
         {
-          reportGoal(request.reported_goal, request.reroute ? GoalStatus::LOCAL_RETRY : GoalStatus::REJECTED,
-                     std::string(request.reroute ? "Could not find a safe detour. " :
-                       "Could not plan a safe route to this goal. ") + reason + ".");
+          if (request.via && !request.reroute)
+            deferContinuation(request, reason);
+          else
+          {
+            reportGoal(request.reported_goal, request.reroute ? GoalStatus::LOCAL_RETRY : GoalStatus::REJECTED,
+                       std::string(request.reroute ? "Could not find a safe detour. " :
+                         "Could not plan a safe route to this goal. ") + reason + ".");
+            if (!request.reroute)
+              clearWaypointQueue("Mission stopped because a standalone route could not be validated.");
+          }
           RCLCPP_WARN(node_->get_logger(), "Global goal (%.3f, %.3f, %.3f) rejected: %s",
                       request.goal.x(), request.goal.y(), request.goal.z(), reason);
         }
@@ -880,8 +981,15 @@ namespace ego_planner
     catch (const std::exception &error)
     {
       pending_global_goal_.reset();
-      reportGoal(request.reported_goal, request.reroute ? GoalStatus::LOCAL_RETRY : GoalStatus::REJECTED,
-                 std::string("Could not start global planning: ") + error.what());
+      if (request.via && !request.reroute)
+        deferContinuation(request, error.what());
+      else
+      {
+        reportGoal(request.reported_goal, request.reroute ? GoalStatus::LOCAL_RETRY : GoalStatus::REJECTED,
+                   std::string("Could not start global planning: ") + error.what());
+        if (!request.reroute)
+          clearWaypointQueue("Mission stopped because the global planning worker could not start.");
+      }
       RCLCPP_ERROR(node_->get_logger(), "Global goal rejected: could not start planning worker: %s", error.what());
     }
   }
@@ -1393,6 +1501,9 @@ namespace ego_planner
       if (newest_goal_)
         reportGoal(*newest_goal_, GoalStatus::CANCELED, "PX4 left Offboard mode.");
       newest_goal_.reset();
+      for (const auto &queued : newest_route_tail_)
+        reportGoal(queued, GoalStatus::CANCELED, "PX4 left Offboard mode.");
+      newest_route_tail_.clear();
       local_cancel_->store(false);
       if (global_cancel_)
         global_cancel_->store(true);

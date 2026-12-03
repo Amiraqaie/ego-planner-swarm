@@ -133,6 +133,8 @@ namespace ego_planner
     std::optional<GoalPose> waypoint_being_passed_;
     bool joined_waypoint_route_ = false;
     std::deque<GoalPose> waypoint_queue_;
+    bool defer_continuation_until_arrival_ = false;
+    void deferContinuation(const GlobalRequest &request, const std::string &reason);
     int max_pending_waypoints_ = 20;
     double waypoint_passage_tolerance_ = 0.45;
     double waypoint_miss_progress_ = 0.45;
@@ -177,6 +179,7 @@ namespace ego_planner
     void refreshPreviewContext();
     PreviewContext livePreviewContext() const;
     void enqueueGoal(GoalPose::ConstSharedPtr goal);
+    void enqueueRoute(nav_msgs::msg::Path::ConstSharedPtr route);
     void processLatestGoal();
     void publishGoalHeartbeat();
 
@@ -194,6 +197,7 @@ namespace ego_planner
 
     std::mutex goal_input_mutex_;
     GoalPose::ConstSharedPtr newest_goal_;
+    std::deque<GoalPose> newest_route_tail_;
     std::shared_ptr<std::atomic_bool> local_cancel_ = std::make_shared<std::atomic_bool>(false);
     std::shared_ptr<std::atomic_bool> global_cancel_;
     std::mutex goal_feedback_mutex_;
@@ -209,6 +213,7 @@ namespace ego_planner
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr waypoint_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr waypoint_3d_sub_;
     rclcpp::Subscription<GoalPose>::SharedPtr next_waypoint_sub_;
+    rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr route_sub_;
     rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr cancel_next_waypoint_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr frontier_centers_sub_;
