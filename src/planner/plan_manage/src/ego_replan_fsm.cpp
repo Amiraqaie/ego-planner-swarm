@@ -2,6 +2,8 @@
 #include <ego_planner/ego_replan_fsm.h>
 #include <limits>
 #include <stdexcept>
+#include <cmath>
+#include <sstream>
 
 namespace ego_planner
 {
@@ -879,8 +881,10 @@ namespace ego_planner
       detail += "\n  - Candidate failed: " + (planner_manager_->localPlanningFailure().empty() ?
           std::string("handoff/publication refused or planning canceled") : planner_manager_->localPlanningFailure());
     else
-      detail += "\n  - Candidate published.";
-    reportDiagnostic(goal, accepted ? GoalStatus::TRAJECTORY_READY : GoalStatus::LOCAL_RETRY, detail);
+      detail += scheduled_previous_ ? "\n  - Candidate published for future activation; not yet executing." :
+                                      "\n  - Candidate published.";
+    reportDiagnostic(goal, accepted ? (scheduled_previous_ ? GoalStatus::GLOBAL_READY : GoalStatus::TRAJECTORY_READY) :
+                                     GoalStatus::LOCAL_RETRY, detail);
   }
 
   void EGOReplanFSM::reportLocalGoal(uint8_t stage, const std::string &detail)
@@ -1307,7 +1311,9 @@ namespace ego_planner
     const double remaining = (handoff - rclcpp::Clock().now()).seconds();
     if (remaining < handoff_min_publish_lead_)
     {
-      manager.setLocalPlanningFailure("Scheduled handoff deadline missed during optimization; discard candidate.");
+      manager.setLocalPlanningFailure("Scheduled handoff deadline missed during optimization; remaining lead=" +
+          std::to_string(remaining) + " s, required=" + std::to_string(handoff_min_publish_lead_) +
+          " s; discard candidate.");
       return false;
     }
     const char *reason = "old spline collision or validation timeout";
@@ -1338,6 +1344,16 @@ namespace ego_planner
   {
     if (!scheduled_previous_)
       return false;
+    bool superseded = false;
+    {
+      std::lock_guard<std::mutex> lock(goal_input_mutex_);
+      superseded = static_cast<bool>(newest_goal_);
+    }
+    if (superseded || local_cancel_->load())
+    {
+      abortScheduledHandoff("newer goal or cancellation invalidated pending switch");
+      return true;
+    }
     auto &candidate = planner_manager_->local_data_;
     const auto now = rclcpp::Clock().now();
     if (scheduled_ack_id_ == -candidate.traj_id_ - 1)
@@ -1365,7 +1381,10 @@ namespace ego_planner
     auto &live = manager.local_data_;
     if (!px4_offboard_.ready() || live.start_time_.nanoseconds() == 0 || local_cancel_->load() ||
         (exec_state_ != EXEC_TRAJ && exec_state_ != REPLAN_TRAJ && exec_state_ != WAIT_TARGET))
+    {
+      manager.setLocalPlanningFailure("Handoff preconditions not met: no running command, cancellation or Offboard unavailable.");
       return false;
+    }
     if (request.continuous_replacement &&
         (manager.grid_map_->getOdomDepthTimeout() || !latest_odom_received_ ||
          std::chrono::steady_clock::now() - *latest_odom_received_ > std::chrono::milliseconds(500)))
@@ -1427,6 +1446,16 @@ namespace ego_planner
     manager.grid_map_->setSearchCancellation(local_cancel_);
     manager.resetLocalDiagnostics();
     const double scale = handoff ? std::pow(handoff_retime_scale_, std::min(handoff_attempts_, 3u)) : 1.0;
+    if (handoff)
+    {
+      std::ostringstream detail;
+      detail << "[HANDOFF] Solve attempt " << handoff_attempts_ + 1 << "/" << handoff_max_attempts_
+             << "; lead=" << handoff_lead_time_ << " s; knot scale=" << scale
+             << "; predecessor=" << previous.traj_id_
+             << "; predicted P=(" << start_pt_.transpose() << "), V=("
+             << start_vel_.transpose() << "), A=(" << start_acc_.transpose() << ").";
+      reportDiagnostic(request.reported_goal, GoalStatus::GLOBAL_READY, detail.str());
+    }
     const bool planned = manager.reboundReplan(start_pt_, start_vel_, start_acc_,
         local_target_pt_, local_target_vel_, true, false, true, scale);
     manager.grid_map_->setSearchCancellation(nullptr);
@@ -1905,6 +1934,13 @@ namespace ego_planner
       }
     }
     pollGlobalReference();
+    // A continuation can schedule a future start inside pollGlobalReference.
+    // Do not evaluate the pending spline as if it were already executing.
+    if (scheduled_previous_)
+    {
+      exec_timer_->reset();
+      return;
+    }
     dispatchNextWaypoint();
 
     static int fsm_num = 0;
@@ -2434,8 +2470,20 @@ namespace ego_planner
       local_target_vel_ = old_velocity;
       plan_and_refine_success = false;
     }
-    if (px4_offboard_.poll() || local_cancel_->load())
+    if (px4_offboard_.poll())
       return false;
+    if (local_cancel_->load())
+    {
+      if (previous && plan_and_refine_success)
+      {
+        local = std::move(*previous);
+        route.last_progress_time_ = progress;
+        local_target_pt_ = old_target;
+        local_target_vel_ = old_velocity;
+      }
+      manager.setLocalPlanningFailure("Local candidate superseded before publication.");
+      return false;
+    }
     have_new_target_ = false;
 
     cout << "refine_success=" << plan_and_refine_success << endl;
@@ -2464,9 +2512,13 @@ namespace ego_planner
       return false;
     }
     reportLocalDiagnostics(diagnostic_goal, plan_and_refine_success,
-        std::string("[LOCAL] ") + (flag_use_poly_init ?
-            (flag_randomPolyTraj ? "Randomized initialization requested" : "Polynomial/global geometry initialization") :
-            "Previous-spline initialization"));
+        std::string(handoff ? "[LOCAL/SCHEDULED] " : "[LOCAL] ") +
+        (flag_randomPolyTraj ? "Randomized initialization requested" :
+         (handoff || flag_use_poly_init ? "Polynomial/global geometry initialization" : "Previous-spline initialization")));
+    if (plan_and_refine_success && handoff)
+      reportDiagnostic(diagnostic_goal, GoalStatus::GLOBAL_READY,
+          "[HANDOFF] Local candidate buffered for time " + std::to_string(handoff->seconds()) +
+          "; predecessor=" + std::to_string(previous->traj_id_) + "; waiting for server activation.");
 
     if (plan_and_refine_success && handoff)
       reportLocalGoal(GoalStatus::GLOBAL_READY, "Local trajectory scheduled; awaiting activation acknowledgment.");

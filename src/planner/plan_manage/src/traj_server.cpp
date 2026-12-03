@@ -227,12 +227,18 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
   px4_offboard_.poll();
   if (msg->traj_id < min_valid_traj_id_ || msg->traj_id <= traj_id_ ||
       (buffered_handoff && msg->traj_id <= buffered_handoff->message->traj_id))
+  {
+    if (msg->scheduled_handoff) acknowledgeHandoff(msg->traj_id, false);
     return;
+  }
   if (px4_offboard_.enabled())
   {
     if (msg->goal_reference_traj_id <= canceled_goal_reference_traj_id_ ||
         msg->goal_reference_traj_id < goal_reference_traj_id_)
+    {
+      if (msg->scheduled_handoff) acknowledgeHandoff(msg->traj_id, false);
       return;
+    }
 
     // A smooth replacement carries its new goal ID on the validated spline.
     // Keep the current trajectory and yaw history until this spline is parsed.
@@ -282,13 +288,16 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
 
   const double duration = pos_traj.getTimeSum();
   if (!std::isfinite(duration) || duration <= 0.0)
+  {
+    if (msg->scheduled_handoff) acknowledgeHandoff(msg->traj_id, false);
     return;
+  }
 
   if (msg->scheduled_handoff)
   {
     const auto switch_time = rclcpp::Time(msg->start_time, RCL_SYSTEM_TIME);
     const auto now = rclcpp::Clock().now();
-    const double old_t = (switch_time - start_time_).seconds();
+    const double old_t = (switch_time - px4_offboard_.executionStart(start_time_)).seconds();
     if (!receive_traj_ || scan_hold || !px4_offboard_.ready() ||
         msg->predecessor_traj_id != traj_id_ || switch_time <= now ||
         old_t < 0.0 || old_t >= traj_duration_ ||
@@ -416,10 +425,15 @@ void cmdCallback()
     buffered_handoff.reset();
     const double lateness = (time_now - rclcpp::Time(pending.message->start_time, RCL_SYSTEM_TIME)).seconds();
     if (lateness > handoff_max_lateness_ || pending.message->predecessor_traj_id != traj_id_)
+    {
+      RCLCPP_WARN(rclcpp::get_logger("traj_server"), "Scheduled activation rejected: lateness=%.6f s or predecessor mismatch.", lateness);
       acknowledgeHandoff(pending.message->traj_id, false);
+    }
     else
     {
       activateTrajectory(pending.message, pending.position, pending.duration);
+      RCLCPP_INFO(rclcpp::get_logger("traj_server"), "Scheduled trajectory activated: id=%lld lateness=%.6f s",
+                  static_cast<long long>(traj_id_), lateness);
       acknowledgeHandoff(pending.message->traj_id, true);
     }
   }
