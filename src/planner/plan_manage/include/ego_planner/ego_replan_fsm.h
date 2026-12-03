@@ -187,6 +187,21 @@ namespace ego_planner
     std::optional<std::chrono::steady_clock::time_point> final_arrival_wait_;
     double final_arrival_timeout_ = 6.0;
     std::optional<std::chrono::steady_clock::time_point> latest_odom_received_;
+    struct ReceivedOdometry
+    {
+      nav_msgs::msg::Odometry::ConstSharedPtr msg;
+      std::chrono::steady_clock::time_point received;
+    };
+    rclcpp::CallbackGroup::SharedPtr odom_receive_group_;
+    std::mutex odom_mailbox_mutex_;
+    std::deque<ReceivedOdometry> odom_mailbox_;
+    std::optional<std::chrono::steady_clock::time_point> latest_odom_rx_;
+    size_t odom_mailbox_dropped_ = 0;
+    double odom_timeout_s_ = 0.50;
+    void receiveOdometry(nav_msgs::msg::Odometry::ConstSharedPtr msg);
+    void drainOdometry();
+    std::string sensingDiagnostics();
+    std::string sensingFailureReason();
     double passage_min_distance_ = std::numeric_limits<double>::infinity();
     double active_goal_min_distance_ = std::numeric_limits<double>::infinity();
     std::optional<Eigen::Vector3d> active_goal_previous_odom_;
@@ -309,7 +324,8 @@ namespace ego_planner
     void checkCollisionCallback();
     void waypointCallback(const std::shared_ptr<const geometry_msgs::msg::PoseStamped> &msg, bool explicit_z);
     void triggerCallback(const std::shared_ptr<const geometry_msgs::msg::PoseStamped> &msg);
-    void odometryCallback(const std::shared_ptr<const nav_msgs::msg::Odometry> &msg);
+    void odometryCallback(const std::shared_ptr<const nav_msgs::msg::Odometry> &msg,
+                          std::chrono::steady_clock::time_point received);
     void swarmTrajsCallback(const std::shared_ptr<const traj_utils::msg::MultiBsplines> &msg);
     void BroadcastBsplineCallback(const std::shared_ptr<const traj_utils::msg::Bspline> &msg);
 

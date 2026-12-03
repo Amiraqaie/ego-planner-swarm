@@ -32,6 +32,9 @@ namespace ego_planner
     handoff_ack_timeout_ = node_->declare_parameter("fsm/handoff_ack_timeout", 0.20);
     handoff_cancel_timeout_ = node_->declare_parameter("fsm/handoff_cancel_timeout", 0.20);
     local_planning_budget_ms_ = node_->declare_parameter("fsm/local_planning_budget_ms", 120.0);
+    odom_timeout_s_ = node_->declare_parameter("fsm/odom_timeout", 0.50);
+    if (!std::isfinite(odom_timeout_s_) || odom_timeout_s_ <= 0.0 || odom_timeout_s_ > 2.0)
+      throw std::invalid_argument("Invalid odometry timeout");
     if (!std::isfinite(local_planning_budget_ms_) || local_planning_budget_ms_ < 10.0 ||
         local_planning_budget_ms_ > 400.0)
       throw std::invalid_argument("Invalid local computation budget");
@@ -118,13 +121,15 @@ namespace ego_planner
     safety_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
                                              std::bind(&EGOReplanFSM::checkCollisionCallback, this));
 
+    // Reception must not be blocked by local optimization. Only the
+    // serialized planner group consumes the mailbox and mutates mission state.
+    odom_receive_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    rclcpp::SubscriptionOptions odom_options;
+    odom_options.callback_group = odom_receive_group_;
     odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
-        "odom_world",
-        1,
-        [this](const std::shared_ptr<const nav_msgs::msg::Odometry> &msg)
-        {
-          this->odometryCallback(msg);
-        });
+        "odom_world", 10,
+        [this](nav_msgs::msg::Odometry::ConstSharedPtr msg) { receiveOdometry(std::move(msg)); },
+        odom_options);
     // std::bind(&EGOReplanFSM::odometryCallback, this, std::placeholders::_1));
 
     if (planner_manager_->pp_.drone_id >= 1)
@@ -722,7 +727,7 @@ namespace ego_planner
     }
     const auto &p = active_reported_goal_->pose.position;
     const Eigen::Vector3d goal(p.x, p.y, p.z);
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = latest_odom_received_.value_or(std::chrono::steady_clock::now());
     double distance = (odom_pos_ - goal).norm();
     if (active_goal_previous_odom_ && active_goal_odom_received_ &&
         now - *active_goal_odom_received_ <= std::chrono::milliseconds(500))
@@ -748,7 +753,7 @@ namespace ego_planner
       passage_odom_received_.reset();
       return;
     }
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = latest_odom_received_.value_or(std::chrono::steady_clock::now());
     double distance = (odom_pos_ - *via).norm();
     // Reject interpolation across stale measurements or discontinuous odometry.
     if (passage_previous_odom_ && passage_odom_received_ &&
@@ -1307,10 +1312,12 @@ namespace ego_planner
     const double switch_elapsed = (handoff - previous.start_time_).seconds();
     if (!px4_offboard_.ready() || manager.grid_map_->getOdomDepthTimeout() ||
         !latest_odom_received_ ||
-        std::chrono::steady_clock::now() - *latest_odom_received_ > std::chrono::milliseconds(500) ||
+        !freshPlanningOdometry() ||
         elapsed < 0.0 || switch_elapsed >= previous.duration_)
     {
-      manager.setLocalPlanningFailure("Cannot schedule handoff: stale sensing, Offboard unavailable or insufficient running spline duration.");
+      const auto sensing_failure = sensingFailureReason();
+      manager.setLocalPlanningFailure(sensing_failure.empty() ?
+          "Cannot schedule handoff: Offboard unavailable or insufficient running spline duration." : sensing_failure);
       return std::nullopt;
     }
     EGOPlannerManager::evaluateLocalCommand(previous, handoff, start_pt_, start_vel_, start_acc_);
@@ -1468,10 +1475,11 @@ namespace ego_planner
       manager.setLocalPlanningFailure("Handoff preconditions not met: no running command, cancellation or Offboard unavailable.");
       return false;
     }
-    if (request.continuous_replacement &&
-        (manager.grid_map_->getOdomDepthTimeout() || !latest_odom_received_ ||
-         std::chrono::steady_clock::now() - *latest_odom_received_ > std::chrono::milliseconds(500)))
+    if (request.continuous_replacement && !sensingFailureReason().empty())
+    {
+      manager.setLocalPlanningFailure(sensingFailureReason());
       return false;
+    }
     const auto generation = px4_offboard_.generation();
     auto previous = live;
     manager.resetLocalDiagnostics();
@@ -1748,7 +1756,84 @@ namespace ego_planner
                             explicit_z ? std::optional(*msg) : std::nullopt});
   }
 
-  void EGOReplanFSM::odometryCallback(const std::shared_ptr<const nav_msgs::msg::Odometry> &msg)
+  void EGOReplanFSM::receiveOdometry(nav_msgs::msg::Odometry::ConstSharedPtr msg)
+  {
+    const auto &p = msg->pose.pose.position;
+    const auto &v = msg->twist.twist.linear;
+    const auto &q = msg->pose.pose.orientation;
+    if (!Eigen::Vector3d(p.x,p.y,p.z).allFinite() ||
+        !Eigen::Vector3d(v.x,v.y,v.z).allFinite() ||
+        !Eigen::Vector4d(q.x,q.y,q.z,q.w).allFinite())
+      return;
+    const auto received = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(odom_mailbox_mutex_);
+    latest_odom_rx_ = received;
+    if (odom_mailbox_.size() >= 64)
+    {
+      odom_mailbox_.pop_front();
+      ++odom_mailbox_dropped_;
+    }
+    odom_mailbox_.push_back({std::move(msg), received});
+  }
+
+  void EGOReplanFSM::drainOdometry()
+  {
+    std::deque<ReceivedOdometry> samples;
+    {
+      std::lock_guard<std::mutex> lock(odom_mailbox_mutex_);
+      samples.swap(odom_mailbox_);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto &sample : samples)
+    {
+      // Do not turn old queued data into apparently fresh odometry.
+      if (std::chrono::duration<double>(now - sample.received).count() <= odom_timeout_s_)
+        odometryCallback(sample.msg, sample.received);
+    }
+  }
+
+  std::string EGOReplanFSM::sensingDiagnostics()
+  {
+    const auto now = std::chrono::steady_clock::now();
+    std::optional<std::chrono::steady_clock::time_point> rx;
+    size_t dropped, queued;
+    {
+      std::lock_guard<std::mutex> lock(odom_mailbox_mutex_);
+      rx = latest_odom_rx_;
+      dropped = odom_mailbox_dropped_;
+      queued = odom_mailbox_.size();
+    }
+    const auto age = [&](const std::optional<std::chrono::steady_clock::time_point> &stamp) {
+      return stamp ? std::chrono::duration<double, std::milli>(now - *stamp).count() : -1.0;
+    };
+    auto map = planner_manager_->grid_map_;
+    std::ostringstream out;
+    out << "odom RX age=" << age(rx) << " ms; processed odom age=" << age(latest_odom_received_)
+        << " ms; odom timeout=" << odom_timeout_s_ * 1000.0
+        << " ms; mailbox queued=" << queued << ", dropped=" << dropped
+        << "; depth fusion=" << (map->depthFusionActive() ? "active" : "inactive")
+        << "; synchronized depth pair age=" << map->depthPairAgeSeconds() * 1000.0
+        << " ms; last depth fusion age=" << map->depthFusionAgeSeconds() * 1000.0
+        << " ms; fusion timeout=" << map->depthFusionTimeoutSeconds() * 1000.0
+        << " ms; depth timeout flag=" << map->getOdomDepthTimeout()
+        << "; last applied OctoMap age=" << map->octomapAppliedAgeSeconds() * 1000.0
+        << " ms (negative age means not observed)";
+    return out.str();
+  }
+
+  std::string EGOReplanFSM::sensingFailureReason()
+  {
+    const bool depth_timeout = planner_manager_->grid_map_->getOdomDepthTimeout();
+    const bool odom_timeout = !freshPlanningOdometry();
+    if (!depth_timeout && !odom_timeout)
+      return {};
+    return std::string(depth_timeout && odom_timeout ? "Odometry and depth-fusion watchdogs expired" :
+        depth_timeout ? "Depth-fusion watchdog expired" : "Fresh processed odometry unavailable") +
+        "; " + sensingDiagnostics();
+  }
+
+  void EGOReplanFSM::odometryCallback(const std::shared_ptr<const nav_msgs::msg::Odometry> &msg,
+      std::chrono::steady_clock::time_point received)
   {
     odom_pos_(0) = msg->pose.pose.position.x;
     odom_pos_(1) = msg->pose.pose.position.y;
@@ -1766,7 +1851,7 @@ namespace ego_planner
     odom_orient_.z() = msg->pose.pose.orientation.z;
 
     have_odom_ = true;
-    latest_odom_received_ = std::chrono::steady_clock::now();
+    latest_odom_received_ = received;
     recordActiveGoalOdometry();
     recordWaypointOdometry();
   }
@@ -1944,7 +2029,8 @@ namespace ego_planner
   {
 
     if (new_state == EMERGENCY_STOP && exec_state_ != EMERGENCY_STOP &&
-        pos_call != "VELOCITY_RECOVERY_HOLD" && pos_call != "SCHEDULED_HANDOFF_ABORT")
+        pos_call != "VELOCITY_RECOVERY_HOLD" && pos_call != "SCHEDULED_HANDOFF_ABORT" &&
+        pos_call != "SENSOR_TIMEOUT" && pos_call != "PREDICTED_COLLISION")
       reportLocalGoal(GoalStatus::SAFETY_STOP, pos_call == "INVALID_TRAJECTORY" ?
           "Emergency stop triggered by an invalid local trajectory." :
           "Emergency stop triggered by the local safety check.");
@@ -2011,6 +2097,7 @@ namespace ego_planner
   {
     exec_timer_->cancel(); // To avoid blockage
     px4_offboard_.poll();
+    drainOdometry();
     refreshPreviewContext();
     if (waitScheduledHandoff())
     {
@@ -2337,7 +2424,7 @@ namespace ego_planner
   bool EGOReplanFSM::freshPlanningOdometry() const
   {
     return have_odom_ && latest_odom_received_ && odom_pos_.allFinite() && odom_vel_.allFinite() &&
-        std::chrono::steady_clock::now() - *latest_odom_received_ <= std::chrono::milliseconds(500);
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - *latest_odom_received_).count() <= odom_timeout_s_;
   }
 
   bool EGOReplanFSM::planFromGlobalTraj(const int trial_times /*=1*/) // zx-todo
@@ -2448,6 +2535,7 @@ namespace ego_planner
     auto map = planner_manager_->grid_map_;
     
     px4_offboard_.poll();
+    drainOdometry();
     if (scheduled_previous_ && px4_offboard_.ready())
     {
       auto &previous = *scheduled_previous_;
@@ -2456,9 +2544,9 @@ namespace ego_planner
       const double old_end = (info->start_time_ - previous.start_time_).seconds();
       const double new_begin = std::max(0.0, (now - info->start_time_).seconds());
       const char *reason = "collision validation failed";
-      if (map->getOdomDepthTimeout() || !latest_odom_received_ ||
-          std::chrono::steady_clock::now() - *latest_odom_received_ > std::chrono::milliseconds(500))
-        abortScheduledHandoff("odometry/depth input timed out");
+      const auto sensing_failure = sensingFailureReason();
+      if (!sensing_failure.empty())
+        abortScheduledHandoff(sensing_failure);
       else if (!planner_manager_->validateHandoffWindow(previous, old_begin, old_end, handoff_validation_budget_ms_, &reason))
         abortScheduledHandoff(std::string("running prefix became unsafe: ") + reason);
       else if (!planner_manager_->validateHandoffWindow(*info, new_begin, info->duration_, handoff_validation_budget_ms_, &reason))
@@ -2469,14 +2557,22 @@ namespace ego_planner
         exec_state_ == WAIT_TARGET || info->start_time_.seconds() < 1e-5)
       return;
 
-    /* ---------- check lost of depth ---------- */
-    if (map->getOdomDepthTimeout())
+    /* ---------- check sensing freshness ---------- */
+    const auto sensing_failure = sensingFailureReason();
+    if (!sensing_failure.empty())
     {
-      reportDiagnostic(active_reported_goal_, GoalStatus::SAFETY_STOP, "[SAFETY] Odometry/depth input timed out; emergency stop.");
-      RCLCPP_ERROR(node_->get_logger(), "Depth Lost! EMERGENCY_STOP");
-
-      enable_fail_safe_ = false;
-      changeFSMExecState(EMERGENCY_STOP, "SAFETY");
+      reportDiagnostic(active_reported_goal_, GoalStatus::SAFETY_STOP, "[SAFETY] " + sensing_failure);
+      if (map->getOdomDepthTimeout())
+        enable_fail_safe_ = false; // retain the existing depth fault policy
+      if (exec_state_ != EMERGENCY_STOP)
+      {
+        if (have_odom_ && odom_pos_.allFinite())
+          callEmergencyStop(odom_pos_);
+        flag_escape_emergency_ = false;
+        changeFSMExecState(EMERGENCY_STOP, "SENSOR_TIMEOUT");
+      }
+      reportLocalGoal(GoalStatus::SAFETY_STOP, "Emergency hold: " + sensing_failure);
+      return;
     }
 
     /* ---------- check trajectory ---------- */
@@ -2543,7 +2639,10 @@ namespace ego_planner
                 planner_manager_->localPlanningFailure());
             RCLCPP_WARN(node_->get_logger(), "Suddenly discovered obstacles. emergency stop! time=%f", t - t_cur);
 
-            changeFSMExecState(EMERGENCY_STOP, "SAFETY");
+            changeFSMExecState(EMERGENCY_STOP, "PREDICTED_COLLISION");
+            reportLocalGoal(GoalStatus::SAFETY_STOP,
+                "Emergency stop: avoidance failed; predicted collision in " +
+                std::to_string(t - t_cur) + " s. " + planner_manager_->localPlanningFailure());
           }
           else
           {

@@ -220,6 +220,11 @@ public:
   Eigen::Vector3d getOrigin();
   int getVoxelNum();
   bool getOdomDepthTimeout() { return md_.flag_depth_odom_timeout_; }
+  bool depthFusionActive() const { return md_.flag_use_depth_fusion; }
+  double depthFusionTimeoutSeconds() const { return mp_.odom_depth_timeout_; }
+  double depthPairAgeSeconds() const;
+  double depthFusionAgeSeconds() const;
+  double octomapAppliedAgeSeconds() const;
   bool useFreeSpaceOnly() { return mp_.use_free_space_only_; }
   bool isUnseen(const Eigen::Vector3d &pos);   // not seen free, not obstacle
   bool isKnownFreePosition(const Eigen::Vector3d &pos);
@@ -259,6 +264,9 @@ public:
 
 private:
   size_t planning_revision_ = 0;
+  std::chrono::steady_clock::time_point last_depth_pair_;
+  std::chrono::steady_clock::time_point last_depth_fused_;
+  std::chrono::steady_clock::time_point last_octomap_applied_;
   std::shared_ptr<std::atomic_bool> canceled_;
   std::chrono::steady_clock::time_point search_deadline_ = std::chrono::steady_clock::time_point::max();
   MappingParameters mp_;
