@@ -193,9 +193,9 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
         msg->goal_reference_traj_id < goal_reference_traj_id_)
       return;
 
-    if (msg->goal_reference_traj_id > goal_reference_traj_id_)
-      clearTrajectory();
-    goal_reference_traj_id_ = msg->goal_reference_traj_id;
+    // A smooth replacement carries its new goal ID on the validated spline.
+    // Keep the current trajectory and yaw history until this spline is parsed.
+    // Stop-and-replan goals still clear via newGoalCallback().
   }
 
   // parse pos traj
@@ -234,6 +234,8 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
   finishScan("A new flight trajectory replaced the scan.");
   scan_hold.reset();
   new_goal_pending = false;
+  if (px4_offboard_.enabled())
+    goal_reference_traj_id_ = msg->goal_reference_traj_id;
   start_time_ = rclcpp::Time(msg->start_time, RCL_SYSTEM_TIME);
   traj_id_ = msg->traj_id;
 

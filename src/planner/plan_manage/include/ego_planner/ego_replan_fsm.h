@@ -108,11 +108,15 @@ namespace ego_planner
       bool reroute;
       std::optional<geometry_msgs::msg::PoseStamped> reported_goal;
       std::optional<Eigen::Vector3d> via = std::nullopt;
+      bool continuous_replacement = false;
+      bool wait_for_stop = false;
     };
     std::optional<GlobalRequest> pending_global_goal_;
     std::optional<GlobalTrajData> prepared_continuation_;
     std::chrono::steady_clock::time_point next_handoff_attempt_;
     unsigned int handoff_attempts_ = 0;
+    std::chrono::steady_clock::time_point replacement_stop_deadline_;
+    void fallbackReplacement(GlobalRequest request, const std::string &reason);
     struct GlobalResult
     {
       std::optional<GlobalTrajData> route;

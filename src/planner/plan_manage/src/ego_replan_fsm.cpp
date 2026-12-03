@@ -888,6 +888,49 @@ namespace ego_planner
     pollGlobalReference();
   }
 
+  void EGOReplanFSM::fallbackReplacement(GlobalRequest request, const std::string &reason)
+  {
+    // A replacement is not a continuation: never return to the canceled goal.
+    // Cancel any old worker and replan from fresh, settled odometry.
+    {
+      std::lock_guard<std::mutex> lock(goal_input_mutex_);
+      if (newest_goal_ || local_cancel_->load())
+      {
+        reportGoal(request.reported_goal, GoalStatus::CANCELED, "Replaced by a newer goal.");
+        return;
+      }
+      if (global_cancel_)
+        global_cancel_->store(true);
+    }
+    if (!px4_offboard_.ready())
+    {
+      reportGoal(request.reported_goal, GoalStatus::CANCELED, "PX4 Offboard is not ready.");
+      clearWaypointQueue("Replacement canceled.");
+      pending_global_goal_.reset();
+      prepared_continuation_.reset();
+      return;
+    }
+    reportGoal(request.reported_goal, GoalStatus::LOCAL_RETRY,
+               "Continuous replacement unavailable: " + reason + ". Holding, then replanning from rest.");
+    RCLCPP_WARN(node_->get_logger(), "Smooth goal replacement fallback: %s", reason.c_str());
+    global_job_superseded_ = global_job_.valid();
+    prepared_continuation_.reset();
+    request.continuous_replacement = false;
+    request.wait_for_stop = true;
+    request.restart = true;
+    pending_global_goal_ = std::move(request);
+    replacement_stop_deadline_ = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(final_arrival_timeout_));
+    have_target_ = false;
+    have_new_target_ = false;
+    have_trigger_ = false;
+    pending_swarm_publish_.reset();
+    joined_waypoint_route_ = false;
+    callEmergencyStop(odom_pos_);
+    changeFSMExecState(WAIT_TARGET, "REPLACEMENT_HOLD");
+  }
+
   void EGOReplanFSM::pollGlobalReference()
   {
     if (prepared_continuation_)
@@ -925,7 +968,10 @@ namespace ego_planner
       const std::string failure = std::string(reason) + "; " + planner_manager_->localPlanningFailure();
       prepared_continuation_.reset();
       pending_global_goal_.reset();
-      deferContinuation(request, failure);
+      if (request.continuous_replacement)
+        fallbackReplacement(request, failure);
+      else
+        deferContinuation(request, failure);
       return;
     }
 
@@ -959,7 +1005,7 @@ namespace ego_planner
         const char *reason = result.failure.empty() ? "no valid global B-spline produced" : result.failure.c_str();
         if (result.route && planner_manager_->validateGlobalReference(*result.route, &reason))
         {
-          if (!request.via || request.reroute)
+          if ((!request.via && !request.continuous_replacement) || request.reroute)
             activateGlobalReference(request, std::move(*result.route));
           else
           {
@@ -972,7 +1018,9 @@ namespace ego_planner
         }
         else
         {
-          if (request.via && !request.reroute)
+          if (request.continuous_replacement)
+            fallbackReplacement(request, reason);
+          else if (request.via && !request.reroute)
             deferContinuation(request, reason);
           else
           {
@@ -991,6 +1039,24 @@ namespace ego_planner
     if (!pending_global_goal_)
       return;
 
+    if (pending_global_goal_->wait_for_stop)
+    {
+      const auto now = std::chrono::steady_clock::now();
+      const bool fresh = have_odom_ && latest_odom_received_ &&
+          now - *latest_odom_received_ <= std::chrono::milliseconds(500);
+      if (!px4_offboard_.ready() || planner_manager_->grid_map_->getOdomDepthTimeout() ||
+          now >= replacement_stop_deadline_)
+      {
+        reportGoal(pending_global_goal_->reported_goal, GoalStatus::REJECTED,
+                   "Replacement stopped: could not confirm a safe, settled odometry state.");
+        pending_global_goal_.reset();
+        clearWaypointQueue("Replacement mission stopped.");
+        return;
+      }
+      if (!fresh || !odom_vel_.allFinite() || odom_vel_.norm() >= 0.1)
+        return;
+      pending_global_goal_->wait_for_stop = false;
+    }
     const auto request = *pending_global_goal_;
     try
     {
@@ -1025,7 +1091,9 @@ namespace ego_planner
     catch (const std::exception &error)
     {
       pending_global_goal_.reset();
-      if (request.via && !request.reroute)
+      if (request.continuous_replacement)
+        fallbackReplacement(request, error.what());
+      else if (request.via && !request.reroute)
         deferContinuation(request, error.what());
       else
       {
@@ -1139,8 +1207,12 @@ namespace ego_planner
     auto previous = live;
     EGOPlannerManager::evaluateLocalCommand(previous, rclcpp::Clock().now(), start_pt_, start_vel_, start_acc_);
 
-    const bool passed = (odom_pos_ - *request.via).norm() <= waypoint_passage_tolerance_;
-    if (exec_state_ == WAIT_TARGET && !passed)
+    const bool replacing = request.continuous_replacement;
+    if (!replacing && !request.via)
+      return false;
+    const bool passed = request.via &&
+        (odom_pos_ - *request.via).norm() <= waypoint_passage_tolerance_;
+    if (exec_state_ == WAIT_TARGET && (!passed || replacing))
       return false;
     if (passed)
     {
@@ -1149,10 +1221,11 @@ namespace ego_planner
     }
     else
     {
-      // Reproject on the inbound leg using the running command at completion
-      // of the global job. Its request-time origin may now be far behind.
+      // Reproject the running command onto the new reference. For a
+      // replacement there is no old waypoint to preserve.
+      const double limit = replacing ? route.global_duration_ : route.via_time_;
       double nearest = std::numeric_limits<double>::infinity();
-      for (double t = 0.0;; t = std::min(t + 0.05, route.via_time_))
+      for (double t = 0.0;; t = std::min(t + 0.05, limit))
       {
         const double distance = (route.referencePosition(t) - start_pt_).squaredNorm();
         if (distance < nearest)
@@ -1160,7 +1233,7 @@ namespace ego_planner
           nearest = distance;
           route.last_progress_time_ = t;
         }
-        if (t >= route.via_time_)
+        if (t >= limit)
           break;
       }
     }
@@ -1169,15 +1242,22 @@ namespace ego_planner
     manager.global_data_ = std::move(route);
     const Eigen::Vector3d old_end = end_pt_;
     const Eigen::Vector3d old_target = local_target_pt_, old_velocity = local_target_vel_;
-    end_pt_ = request.goal;
+    end_pt_ = manager.global_data_.referencePosition(manager.global_data_.global_duration_);
     getLocalTarget();
 
     manager.grid_map_->setSearchCancellation(local_cancel_);
     const bool planned = manager.reboundReplan(start_pt_, start_vel_, start_acc_,
         local_target_pt_, local_target_vel_, true, false);
     manager.grid_map_->setSearchCancellation(nullptr);
-    if (!planned || !manager.prepareWaypointHandoff(previous) || !publishLocalSpline(generation))
+    const auto previous_goal_id = goal_reference_traj_id_;
+    const bool handoff_ready = planned && manager.prepareWaypointHandoff(previous);
+    if (handoff_ready && replacing)
+      goal_reference_traj_id_ = live.traj_id_;
+    // For smooth replacement the validated spline itself carries the new
+    // mission ID. A separate new-goal notification would clear the server.
+    if (!handoff_ready || !publishLocalSpline(generation))
     {
+      goal_reference_traj_id_ = previous_goal_id;
       manager.global_data_ = std::move(old_route);
       live = std::move(previous);
       end_pt_ = old_end;
@@ -1188,18 +1268,23 @@ namespace ego_planner
     }
 
     resetPassageTracking();
-    // Carry the closest measured approach from the inbound flight into the
-    // via tracker; the continuation might be activated late in that flight.
-    passage_min_distance_ = active_goal_min_distance_;
-    passage_previous_odom_ = active_goal_previous_odom_;
-    passage_odom_received_ = active_goal_odom_received_;
     final_arrival_wait_.reset();
-    waypoint_being_passed_ = std::move(active_reported_goal_);
-    if (passed)
+    if (!replacing)
     {
-      reportGoal(waypoint_being_passed_, GoalStatus::REACHED, "Odometry confirmed passage through this waypoint.");
-      waypoint_being_passed_.reset();
+      // Carry the closest measured approach from the inbound flight into
+      // the via tracker when joining the next waypoint.
+      passage_min_distance_ = active_goal_min_distance_;
+      passage_previous_odom_ = active_goal_previous_odom_;
+      passage_odom_received_ = active_goal_odom_received_;
+      waypoint_being_passed_ = std::move(active_reported_goal_);
+      if (passed)
+      {
+        reportGoal(waypoint_being_passed_, GoalStatus::REACHED, "Odometry confirmed passage through this waypoint.");
+        waypoint_being_passed_.reset();
+      }
     }
+    else
+      waypoint_being_passed_.reset();
     active_reported_goal_ = request.reported_goal;
     resetActiveGoalDistance();
     exact_global_goal_ = request.exact;
@@ -1207,8 +1292,10 @@ namespace ego_planner
     have_target_ = true;
     have_new_target_ = false;
     last_local_goal_status_.clear();
-    changeFSMExecState(EXEC_TRAJ, "NEXT_WAYPOINT");
-    reportLocalGoal(GoalStatus::TRAJECTORY_READY, "The next waypoint is active on a continuous trajectory.");
+    changeFSMExecState(EXEC_TRAJ, replacing ? "SMOOTH_NEW_GOAL" : "NEXT_WAYPOINT");
+    reportLocalGoal(GoalStatus::TRAJECTORY_READY, replacing ?
+        "New goal is active on a continuous trajectory." :
+        "The next waypoint is active on a continuous trajectory.");
     publishSwarmTrajs(false);
     displayGlobalReference();
     return true;
@@ -1295,6 +1382,24 @@ namespace ego_planner
       reportGoal(waypoint_being_passed_, GoalStatus::CANCELED, "The active route was replaced by a new goal.");
       waypoint_being_passed_.reset();
       planner_manager_->global_data_.via_waypoint_.reset();
+    }
+    const auto &running = planner_manager_->local_data_;
+    const bool smooth_replacement = explicit_z && have_target_ && px4_offboard_.ready() &&
+        (exec_state_ == EXEC_TRAJ || exec_state_ == REPLAN_TRAJ) &&
+        running.start_time_.nanoseconds() != 0 &&
+        (rclcpp::Clock().now() - running.start_time_).seconds() < running.duration_;
+    if (smooth_replacement)
+    {
+      // Retire the old mission identity but retain its running reference
+      // and the safety/replanning FSM until the replacement is validated.
+      reportGoal(active_reported_goal_, GoalStatus::CANCELED, "Replaced by a newer goal.");
+      active_reported_goal_.reset();
+      resetActiveGoalDistance();
+      last_local_goal_status_.clear();
+      final_arrival_wait_.reset();
+      reportGoal(*msg, GoalStatus::GLOBAL_SEARCH, "Preparing smooth goal replacement while the current segment runs.");
+      requestGlobalReference({end_wp, false, exact, false, *msg, std::nullopt, true});
+      return;
     }
     if (explicit_z && have_target_)
     {
@@ -1574,6 +1679,17 @@ namespace ego_planner
     refreshPreviewContext();
     processLatestGoal();
     updateWaypointPassage();
+    if (pending_global_goal_ && pending_global_goal_->continuous_replacement)
+    {
+      const auto &running = planner_manager_->local_data_;
+      if (exec_state_ == EMERGENCY_STOP ||
+          running.start_time_.nanoseconds() == 0 ||
+          (rclcpp::Clock().now() - running.start_time_).seconds() >= running.duration_)
+      {
+        const auto request = *pending_global_goal_;
+        fallbackReplacement(request, "previous trajectory expired or required emergency stop");
+      }
+    }
     pollGlobalReference();
     dispatchNextWaypoint();
 
@@ -1752,6 +1868,12 @@ namespace ego_planner
       {
         if (t_cur > info->duration_ - 1e-2)
         {
+          if (pending_global_goal_ && pending_global_goal_->continuous_replacement)
+          {
+            const auto request = *pending_global_goal_;
+            fallbackReplacement(request, "previous segment completed before the new join was ready");
+            goto force_return;
+          }
           if (target_type_ != TARGET_TYPE::PRESET_TARGET)
           {
             if (planner_manager_->global_data_.via_waypoint_)
@@ -2028,7 +2150,8 @@ namespace ego_planner
     auto &local = manager.local_data_;
     std::optional<LocalTrajData> previous;
     Eigen::Vector3d old_target, old_velocity;
-    if ((joined_waypoint_route_ || (pending_global_goal_ && pending_global_goal_->via)) &&
+    if ((joined_waypoint_route_ || (pending_global_goal_ &&
+        (pending_global_goal_->via || pending_global_goal_->continuous_replacement))) &&
         px4_offboard_.ready() && (exec_state_ == REPLAN_TRAJ || exec_state_ == EXEC_TRAJ) &&
         local.start_time_.nanoseconds() != 0 &&
         (rclcpp::Clock().now() - local.start_time_).seconds() < local.duration_)
