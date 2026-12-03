@@ -248,13 +248,19 @@ public:
   {
     canceled_ = std::move(canceled);
   }
-  bool searchCanceled() const { return canceled_ && canceled_->load(std::memory_order_relaxed); }
+  void setSearchDeadline(std::chrono::steady_clock::time_point deadline) { search_deadline_ = deadline; }
+  bool searchCanceled() const
+  {
+    return (canceled_ && canceled_->load(std::memory_order_relaxed)) ||
+        std::chrono::steady_clock::now() >= search_deadline_;
+  }
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
 private:
   size_t planning_revision_ = 0;
   std::shared_ptr<std::atomic_bool> canceled_;
+  std::chrono::steady_clock::time_point search_deadline_ = std::chrono::steady_clock::time_point::max();
   MappingParameters mp_;
   MappingData md_;
   std::vector<float> clearance_cost_;

@@ -220,6 +220,22 @@ namespace ego_planner
            next_sample > elapsed && next_sample < duration + 1e-3;
   }
 
+  bool EGOPlannerManager::initialStateFeasible(const Eigen::Vector3d &velocity,
+      const Eigen::Vector3d &acceleration, std::string &reason) const
+  {
+    const double vlim = pp_.max_vel_ * (1.0 + pp_.feasibility_tolerance_) + 1e-4;
+    const double alim = pp_.max_acc_ * (1.0 + pp_.feasibility_tolerance_) + 1e-4;
+    if (velocity.allFinite() && acceleration.allFinite() &&
+        velocity.cwiseAbs().maxCoeff() <= vlim && acceleration.cwiseAbs().maxCoeff() <= alim)
+      return true;
+    std::ostringstream out;
+    out << "Fixed initial state is infeasible: V=(" << velocity.transpose()
+        << ") m/s, A=(" << acceleration.transpose() << ") m/s^2; component limits V="
+        << vlim << ", A=" << alim << "; retiming cannot change exact initial P/V/A.";
+    reason = out.str();
+    return false;
+  }
+
   bool EGOPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
                                         Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed, double knot_scale)
@@ -232,6 +248,13 @@ namespace ego_planner
       return false;
     local_planning_failure_ = "Could not build a usable initial local trajectory.";
     const auto note = [&](const std::string &detail) { local_diagnostics_.push_back(detail); };
+    std::string initial_reason;
+    if (!start_pt.allFinite() || !initialStateFeasible(start_vel, start_acc, initial_reason))
+    {
+      local_planning_failure_ = initial_reason.empty() ? "Nonfinite initial position." : initial_reason;
+      note("[KINEMATICS] " + local_planning_failure_ + " Skipping redundant optimization.");
+      return false;
+    }
     if ((start_pt - local_target_pt).norm() < 0.2)
     {
       local_planning_failure_ = "Local target is within 0.20 m of the planning start.";
@@ -253,6 +276,11 @@ namespace ego_planner
     bool polynomial_seed = false;
     do
     {
+      if (grid_map_->searchCanceled())
+      {
+        local_planning_failure_ = "Local planning canceled or computation deadline reached during initialization.";
+        return false;
+      }
       point_set.clear();
       start_end_derivatives.clear();
       flag_regenerate = false;
@@ -312,7 +340,7 @@ namespace ego_planner
             last_pt = pt;
             point_set.push_back(pt);
           }
-        } while (flag_too_far || point_set.size() < 7); // To make sure the initial path has enough points.
+        } while (!grid_map_->searchCanceled() && (flag_too_far || point_set.size() < 7)); // To make sure the initial path has enough points.
         t -= ts;
         start_end_derivatives.push_back(gl_traj.evaluateVel(0));
         start_end_derivatives.push_back(local_target_vel);
@@ -382,7 +410,7 @@ namespace ego_planner
               id++;
           }
           point_set.push_back(local_target_pt);
-        } while (point_set.size() < 7); // If the start point is very close to end point, this will help
+        } while (!grid_map_->searchCanceled() && point_set.size() < 7); // If the start point is very close to end point, this will help
 
         start_end_derivatives.push_back(local_data_.velocity_traj_.evaluateDeBoorT(t_cur));
         start_end_derivatives.push_back(local_target_vel);
@@ -398,6 +426,11 @@ namespace ego_planner
       }
     } while (flag_regenerate);
 
+    if (grid_map_->searchCanceled())
+    {
+      local_planning_failure_ = "Local planning canceled or computation deadline reached during seed generation.";
+      return false;
+    }
     // 将轨迹变为B样条轨迹
     global_data_.local_knot_reference_times_.clear();
     const bool route_seed = allow_route_seed && polynomial_seed && sampleGridRoute(start_pt, local_target_pt, point_set);
@@ -448,7 +481,7 @@ namespace ego_planner
       original_control_points = ctrl_pts;
     const double original_ts = ts;
     const auto retryWithoutTracking = [&]() {
-      if (!bspline_optimizer_->hasGlobalTrackingReference())
+      if (grid_map_->searchCanceled() || !bspline_optimizer_->hasGlobalTrackingReference())
         return false;
       bspline_optimizer_->setGlobalTrackingReference({});
       ctrl_pts = original_control_points;
@@ -462,6 +495,11 @@ namespace ego_planner
     double rebound_collision = 0.0;
     while (true)
     {
+      if (grid_map_->searchCanceled())
+      {
+        local_planning_failure_ = "Local computation deadline reached before optimization fallback.";
+        return false;
+      }
       bspline_optimizer_->beginReplan(global_data_, ts);
       const auto segments = bspline_optimizer_->initControlPoints(ctrl_pts, true);
       // 计算时间差并更新时间

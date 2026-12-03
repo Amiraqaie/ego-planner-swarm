@@ -137,6 +137,10 @@ namespace ego_planner
     int64_t scheduled_previous_goal_id_ = 0;
     void clearScheduledState();
     double handoff_cancel_timeout_ = 0.20;
+    double local_planning_budget_ms_ = 120.0;
+    std::chrono::steady_clock::time_point local_cycle_deadline_;
+    void beginLocalPlanningCycle();
+    bool freshPlanningOdometry() const;
     rclcpp::Subscription<std_msgs::msg::Int64>::SharedPtr handoff_ack_sub_;
     std::optional<rclcpp::Time> predictHandoff(LocalTrajData &previous);
     bool validateScheduledCandidate(LocalTrajData &previous, const rclcpp::Time &handoff);

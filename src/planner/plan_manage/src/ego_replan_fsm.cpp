@@ -31,6 +31,10 @@ namespace ego_planner
     handoff_min_publish_lead_ = node_->declare_parameter("fsm/handoff_min_publish_lead", 0.05);
     handoff_ack_timeout_ = node_->declare_parameter("fsm/handoff_ack_timeout", 0.20);
     handoff_cancel_timeout_ = node_->declare_parameter("fsm/handoff_cancel_timeout", 0.20);
+    local_planning_budget_ms_ = node_->declare_parameter("fsm/local_planning_budget_ms", 120.0);
+    if (!std::isfinite(local_planning_budget_ms_) || local_planning_budget_ms_ < 10.0 ||
+        local_planning_budget_ms_ > 400.0)
+      throw std::invalid_argument("Invalid local computation budget");
     if (!std::isfinite(handoff_cancel_timeout_) || handoff_cancel_timeout_ <= 0.0 || handoff_cancel_timeout_ > 1.0)
       throw std::invalid_argument("Invalid handoff cancellation timeout");
     handoff_validation_budget_ms_ = node_->declare_parameter("fsm/handoff_validation_budget_ms", 20.0);
@@ -1522,7 +1526,15 @@ namespace ego_planner
     end_pt_ = manager.global_data_.referencePosition(manager.global_data_.global_duration_);
     getLocalTarget();
 
+    beginLocalPlanningCycle();
+    if (handoff)
+    {
+      const auto remaining = (*handoff - rclcpp::Clock().now()).seconds() - handoff_min_publish_lead_;
+      local_cycle_deadline_ = std::min(local_cycle_deadline_, std::chrono::steady_clock::now() +
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(remaining)));
+    }
     manager.grid_map_->setSearchCancellation(local_cancel_);
+    manager.grid_map_->setSearchDeadline(local_cycle_deadline_);
     manager.resetLocalDiagnostics();
     const double scale = handoff ? std::pow(handoff_retime_scale_, std::min(handoff_attempts_, 3u)) : 1.0;
     if (handoff)
@@ -1538,6 +1550,9 @@ namespace ego_planner
     const bool planned = manager.reboundReplan(start_pt_, start_vel_, start_acc_,
         local_target_pt_, local_target_vel_, true, false, true, scale);
     manager.grid_map_->setSearchCancellation(nullptr);
+    manager.grid_map_->setSearchDeadline(std::chrono::steady_clock::time_point::max());
+    if (!planned && std::chrono::steady_clock::now() >= local_cycle_deadline_)
+      manager.setLocalPlanningFailure("Local computation budget exhausted; yielding to sensor and safety callbacks.");
     const auto previous_goal_id = goal_reference_traj_id_;
     const bool handoff_ready = planned && (handoff ?
         validateScheduledCandidate(previous, *handoff) : manager.prepareWaypointHandoff(previous));
@@ -1928,7 +1943,8 @@ namespace ego_planner
   void EGOReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call)
   {
 
-    if (new_state == EMERGENCY_STOP && exec_state_ != EMERGENCY_STOP)
+    if (new_state == EMERGENCY_STOP && exec_state_ != EMERGENCY_STOP &&
+        pos_call != "VELOCITY_RECOVERY_HOLD" && pos_call != "SCHEDULED_HANDOFF_ABORT")
       reportLocalGoal(GoalStatus::SAFETY_STOP, pos_call == "INVALID_TRAJECTORY" ?
           "Emergency stop triggered by an invalid local trajectory." :
           "Emergency stop triggered by the local safety check.");
@@ -2073,7 +2089,7 @@ namespace ego_planner
 
             publishSwarmTrajs(true);
           }
-          else if (have_target_)
+          else if (have_target_ && exec_state_ != EMERGENCY_STOP)
           {
             RCLCPP_ERROR(node_->get_logger(), "Failed to generate the first trajectory!!!");
             reportLocalGoal(GoalStatus::LOCAL_RETRY, planner_manager_->localPlanningFailure());
@@ -2099,7 +2115,7 @@ namespace ego_planner
         flag_escape_emergency_ = true;
         publishSwarmTrajs(false);
       }
-      else if (have_target_)
+      else if (have_target_ && exec_state_ != EMERGENCY_STOP)
       {
         reportLocalGoal(GoalStatus::LOCAL_RETRY, planner_manager_->localPlanningFailure());
         if (continously_called_times_ > 200)
@@ -2125,7 +2141,7 @@ namespace ego_planner
         changeFSMExecState(EXEC_TRAJ, "FSM");
         publishSwarmTrajs(false);
       }
-      else if (have_target_)
+      else if (have_target_ && exec_state_ != EMERGENCY_STOP)
       {
         reportLocalGoal(GoalStatus::LOCAL_RETRY, planner_manager_->localPlanningFailure());
         static rclcpp::Time last_route_time(0, 0, RCL_SYSTEM_TIME);
@@ -2289,7 +2305,8 @@ namespace ego_planner
       }
       else
       {
-        if (enable_fail_safe_ && odom_vel_.norm() < 0.1)
+        if (enable_fail_safe_ && freshPlanningOdometry() &&
+            !planner_manager_->grid_map_->getOdomDepthTimeout() && odom_vel_.norm() < 0.1)
           changeFSMExecState(have_target_ ? GEN_NEW_TRAJ : WAIT_TARGET, "FSM");
       }
 
@@ -2310,8 +2327,42 @@ namespace ego_planner
     }
   }
 
+  void EGOReplanFSM::beginLocalPlanningCycle()
+  {
+    local_cycle_deadline_ = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double, std::milli>(local_planning_budget_ms_));
+  }
+
+  bool EGOReplanFSM::freshPlanningOdometry() const
+  {
+    return have_odom_ && latest_odom_received_ && odom_pos_.allFinite() && odom_vel_.allFinite() &&
+        std::chrono::steady_clock::now() - *latest_odom_received_ <= std::chrono::milliseconds(500);
+  }
+
   bool EGOReplanFSM::planFromGlobalTraj(const int trial_times /*=1*/) // zx-todo
   {
+    beginLocalPlanningCycle();
+    if (!freshPlanningOdometry())
+    {
+      planner_manager_->setLocalPlanningFailure("Waiting for fresh finite odometry before local planning.");
+      return false;
+    }
+    std::string reason;
+    if (!planner_manager_->initialStateFeasible(odom_vel_, Eigen::Vector3d::Zero(), reason))
+    {
+      planner_manager_->setLocalPlanningFailure(reason);
+      reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
+          "[KINEMATICS] " + reason + " No normal optimization attempted.");
+      if (px4_offboard_.ready() && !planner_manager_->grid_map_->getOdomDepthTimeout())
+      {
+        callEmergencyStop(odom_pos_);
+        flag_escape_emergency_ = false;
+        changeFSMExecState(EMERGENCY_STOP, "VELOCITY_RECOVERY_HOLD");
+        reportLocalGoal(GoalStatus::SAFETY_STOP, "Initial measured velocity exceeds limit; holding until fresh odometry confirms rest.");
+      }
+      return false;
+    }
     start_pt_ = odom_pos_;
     start_vel_ = odom_vel_;
     start_acc_.setZero();
@@ -2322,7 +2373,8 @@ namespace ego_planner
     else
       flag_random_poly_init = true;
 
-    for (int i = 0; i < trial_times && have_target_ && !local_cancel_->load(); i++)
+    for (int i = 0; i < trial_times && have_target_ && !local_cancel_->load() &&
+         std::chrono::steady_clock::now() < local_cycle_deadline_; i++)
     {
       if (callReboundReplan(true, flag_random_poly_init))
       {
@@ -2334,7 +2386,7 @@ namespace ego_planner
 
   bool EGOReplanFSM::planFromCurrentTraj(const int trial_times /*=1*/)
   {
-
+    beginLocalPlanningCycle();
     auto *info = &planner_manager_->local_data_;
     const auto elapsed = [info] {
       return (rclcpp::Clock().now() - info->start_time_).seconds();
@@ -2364,13 +2416,16 @@ namespace ego_planner
       reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
           "[REPLAN] Previous-spline initialization failed: " + planner_manager_->localPlanningFailure() +
           "; retry with polynomial/global-geometry initialization.");
+      if (std::chrono::steady_clock::now() >= local_cycle_deadline_ || exec_state_ == EMERGENCY_STOP)
+        return false;
       success = callReboundReplan(true, false);
       if (!success)
       {
         reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
             "[REPLAN] Polynomial/global-geometry attempt failed: " + planner_manager_->localPlanningFailure() +
             "; retry randomized initialization.");
-        for (int i = 0; i < trial_times; i++)
+        for (int i = 0; i < trial_times && std::chrono::steady_clock::now() < local_cycle_deadline_ &&
+             exec_state_ != EMERGENCY_STOP; i++)
         {
           success = callReboundReplan(true, true);
           if (success)
@@ -2541,12 +2596,28 @@ namespace ego_planner
     getLocalTarget();
 
     auto map = planner_manager_->grid_map_;
+    auto deadline = local_cycle_deadline_;
+    if (handoff)
+    {
+      const auto remaining = (*handoff - rclcpp::Clock().now()).seconds() - handoff_min_publish_lead_;
+      deadline = std::min(deadline, std::chrono::steady_clock::now() +
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(remaining)));
+    }
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      manager.setLocalPlanningFailure("Local computation budget exhausted before solve.");
+      return false;
+    }
     map->setSearchCancellation(local_cancel_);
+    map->setSearchDeadline(deadline);
     const double scale = handoff && flag_randomPolyTraj ? handoff_retime_scale_ : 1.0;
     bool plan_and_refine_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_,
             (handoff.has_value() || have_new_target_ || flag_use_poly_init), flag_randomPolyTraj, true, scale);
     map->setSearchCancellation(nullptr);
+    map->setSearchDeadline(std::chrono::steady_clock::time_point::max());
+    if (!plan_and_refine_success && std::chrono::steady_clock::now() >= deadline)
+      manager.setLocalPlanningFailure("Local computation budget exhausted; yielding to sensor and safety callbacks.");
     if (previous && (!plan_and_refine_success || !(handoff ?
         validateScheduledCandidate(*previous, *handoff) : manager.prepareWaypointHandoff(*previous))))
     {

@@ -34,6 +34,8 @@ namespace ego_planner
                        Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed = true,
                        double knot_scale = 1.0);
     bool canReuseLocalTrajectory(double elapsed) const;
+    bool initialStateFeasible(const Eigen::Vector3d &velocity, const Eigen::Vector3d &acceleration,
+                              std::string &reason) const;
     bool EmergencyStop(Eigen::Vector3d stop_pos);
     std::optional<GlobalTrajData> buildGlobalReference(
         const GridMap::Ptr &map, SwarmTrajData swarm,
