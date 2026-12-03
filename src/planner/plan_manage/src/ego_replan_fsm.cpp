@@ -953,7 +953,7 @@ namespace ego_planner
         // solve from a new execution state while the original spline runs.
         if (!prepared_continuation_)
           return;  // Offboard loss may have cleared the request.
-        RCLCPP_WARN(node_->get_logger(), "Waypoint join attempt %u failed: %s",
+        RCLCPP_WARN(node_->get_logger(), "Continuous join attempt %u failed: %s",
                     handoff_attempts_ + 1, planner_manager_->localPlanningFailure().c_str());
         if (++handoff_attempts_ < 5)
         {
@@ -1203,6 +1203,10 @@ namespace ego_planner
     if (!px4_offboard_.ready() || live.start_time_.nanoseconds() == 0 || local_cancel_->load() ||
         (exec_state_ != EXEC_TRAJ && exec_state_ != REPLAN_TRAJ && exec_state_ != WAIT_TARGET))
       return false;
+    if (request.continuous_replacement &&
+        (manager.grid_map_->getOdomDepthTimeout() || !latest_odom_received_ ||
+         std::chrono::steady_clock::now() - *latest_odom_received_ > std::chrono::milliseconds(500)))
+      return false;
     const auto generation = px4_offboard_.generation();
     auto previous = live;
     EGOPlannerManager::evaluateLocalCommand(previous, rclcpp::Clock().now(), start_pt_, start_vel_, start_acc_);
@@ -1399,6 +1403,14 @@ namespace ego_planner
       final_arrival_wait_.reset();
       reportGoal(*msg, GoalStatus::GLOBAL_SEARCH, "Preparing smooth goal replacement while the current segment runs.");
       requestGlobalReference({end_wp, false, exact, false, *msg, std::nullopt, true});
+      return;
+    }
+    if (explicit_z && !have_target_ && exec_state_ == WAIT_TARGET &&
+        running.start_time_.nanoseconds() != 0 && px4_offboard_.ready() &&
+        odom_vel_.allFinite() && odom_vel_.norm() >= 0.1)
+    {
+      fallbackReplacement({end_wp, true, exact, false, *msg},
+                          "the previous hold has not settled");
       return;
     }
     if (explicit_z && have_target_)
@@ -1683,6 +1695,7 @@ namespace ego_planner
     {
       const auto &running = planner_manager_->local_data_;
       if (exec_state_ == EMERGENCY_STOP ||
+          planner_manager_->grid_map_->getOdomDepthTimeout() ||
           running.start_time_.nanoseconds() == 0 ||
           (rclcpp::Clock().now() - running.start_time_).seconds() >= running.duration_)
       {
