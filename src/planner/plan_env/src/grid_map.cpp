@@ -1315,20 +1315,6 @@ void GridMap::publishFreeSpace()
   free_space_pub_->publish(msg);
 }
 
-namespace
-{
-double sensorAge(std::chrono::steady_clock::time_point stamp)
-{
-  if (stamp == std::chrono::steady_clock::time_point{})
-    return -1.0; // not observed, not a zero-age measurement
-  return std::chrono::duration<double>(std::chrono::steady_clock::now() - stamp).count();
-}
-}
-
-double GridMap::depthPairAgeSeconds() const { return sensorAge(last_depth_pair_); }
-double GridMap::depthFusionAgeSeconds() const { return sensorAge(last_depth_fused_); }
-double GridMap::octomapAppliedAgeSeconds() const { return sensorAge(last_octomap_applied_); }
-
 void GridMap::updateOccupancyCallback()
 {
   if (md_.last_occ_update_time_.seconds() < 1.0)
@@ -1374,7 +1360,6 @@ void GridMap::updateOccupancyCallback()
   //   ROS_WARN("Fusion: cur t = %lf, avg t = %lf, max t = %lf", (t2 - t1).toSec(),
   //            md_.fuse_time_ / md_.update_num_, md_.max_fuse_time_);
 
-  last_depth_fused_ = std::chrono::steady_clock::now();
   md_.occ_need_update_ = false;
   md_.local_updated_ = false;
 }
@@ -1413,7 +1398,6 @@ void GridMap::depthPoseCallback(const sensor_msgs::msg::Image::ConstPtr &img,
   }
 
   md_.flag_use_depth_fusion = true;
-  last_depth_pair_ = std::chrono::steady_clock::now();
 }
 
 void GridMap::odomCallback(const nav_msgs::msg::Odometry::SharedPtr odom)
@@ -1645,7 +1629,6 @@ void GridMap::freeOctomapCallback(const octomap_msgs::msg::Octomap::ConstSharedP
   else if (global_octree_enabled_ && global_octree_max_depth_ > depth)
     RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
                          "Configured global octree depths exceed the input tree depth (%d)", depth);
-  last_octomap_applied_ = std::chrono::steady_clock::now();
 }
 
 void GridMap::trimFreeBuffer()
@@ -1950,5 +1933,4 @@ void GridMap::depthOdomCallback(const sensor_msgs::msg::Image::ConstPtr &img,
 
   md_.occ_need_update_ = true;
   md_.flag_use_depth_fusion = true;
-  last_depth_pair_ = std::chrono::steady_clock::now();
 }

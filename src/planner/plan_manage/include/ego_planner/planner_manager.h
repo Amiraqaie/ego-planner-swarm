@@ -34,10 +34,6 @@ namespace ego_planner
                        Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed = true,
                        double knot_scale = 1.0);
     bool canReuseLocalTrajectory(double elapsed) const;
-    bool initialStateFeasible(const Eigen::Vector3d &velocity, const Eigen::Vector3d &acceleration,
-                              std::string &reason) const;
-    bool planVelocityRecovery(const Eigen::Vector3d &position, const Eigen::Vector3d &velocity,
-                              double max_duration, double validation_budget_ms);
     bool EmergencyStop(Eigen::Vector3d stop_pos);
     std::optional<GlobalTrajData> buildGlobalReference(
         const GridMap::Ptr &map, SwarmTrajData swarm,
@@ -103,7 +99,6 @@ namespace ego_planner
     // Separate storage for the local executor and the single global worker.
     std::vector<std::string> local_diagnostics_, global_diagnostics_;
 
-    int64_t trajectory_id_high_water_ = 0;
     int continous_failures_count_{0};
 
     bool sampleTrackingReference(std::vector<Eigen::Vector3d> &points);

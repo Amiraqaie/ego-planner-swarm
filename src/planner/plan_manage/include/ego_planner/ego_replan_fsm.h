@@ -35,7 +35,6 @@
 #include <future>
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/int64.hpp>
-#include <std_msgs/msg/int64_multi_array.hpp>
 
 using std::vector;
 
@@ -127,27 +126,6 @@ namespace ego_planner
     int handoff_retry_interval_ms_ = 150;
     std::optional<LocalTrajData> scheduled_previous_;
     int64_t scheduled_ack_id_ = 0;
-    bool scheduled_cancel_requested_ = false;
-    std::optional<int64_t> scheduled_cancel_active_id_;
-    std::chrono::steady_clock::time_point scheduled_cancel_deadline_;
-    rclcpp::Publisher<std_msgs::msg::Int64>::SharedPtr handoff_cancel_pub_;
-    rclcpp::Subscription<std_msgs::msg::Int64MultiArray>::SharedPtr handoff_cancel_ack_sub_;
-    std::optional<GlobalTrajData> scheduled_previous_route_;
-    Eigen::Vector3d scheduled_previous_end_, scheduled_previous_target_, scheduled_previous_velocity_;
-    int64_t scheduled_previous_goal_id_ = 0;
-    std::optional<geometry_msgs::msg::PoseStamped> scheduled_previous_reported_goal_;
-    std::optional<geometry_msgs::msg::PoseStamped> scheduled_previous_via_goal_;
-    bool scheduled_previous_exact_ = false;
-    bool scheduled_previous_joined_ = false;
-    void clearScheduledState();
-    double handoff_cancel_timeout_ = 0.20;
-    double local_planning_budget_ms_ = 120.0;
-    bool velocity_recovery_enabled_ = false;
-    bool velocity_recovery_active_ = false;
-    double velocity_recovery_max_duration_ = 1.0;
-    std::chrono::steady_clock::time_point local_cycle_deadline_;
-    void beginLocalPlanningCycle();
-    bool freshPlanningOdometry() const;
     rclcpp::Subscription<std_msgs::msg::Int64>::SharedPtr handoff_ack_sub_;
     std::optional<rclcpp::Time> predictHandoff(LocalTrajData &previous);
     bool validateScheduledCandidate(LocalTrajData &previous, const rclcpp::Time &handoff);
@@ -194,21 +172,6 @@ namespace ego_planner
     std::optional<std::chrono::steady_clock::time_point> final_arrival_wait_;
     double final_arrival_timeout_ = 6.0;
     std::optional<std::chrono::steady_clock::time_point> latest_odom_received_;
-    struct ReceivedOdometry
-    {
-      nav_msgs::msg::Odometry::ConstSharedPtr msg;
-      std::chrono::steady_clock::time_point received;
-    };
-    rclcpp::CallbackGroup::SharedPtr odom_receive_group_;
-    std::mutex odom_mailbox_mutex_;
-    std::deque<ReceivedOdometry> odom_mailbox_;
-    std::optional<std::chrono::steady_clock::time_point> latest_odom_rx_;
-    size_t odom_mailbox_dropped_ = 0;
-    double odom_timeout_s_ = 0.50;
-    void receiveOdometry(nav_msgs::msg::Odometry::ConstSharedPtr msg);
-    void drainOdometry();
-    std::string sensingDiagnostics();
-    std::string sensingFailureReason();
     double passage_min_distance_ = std::numeric_limits<double>::infinity();
     double active_goal_min_distance_ = std::numeric_limits<double>::infinity();
     std::optional<Eigen::Vector3d> active_goal_previous_odom_;
@@ -331,8 +294,7 @@ namespace ego_planner
     void checkCollisionCallback();
     void waypointCallback(const std::shared_ptr<const geometry_msgs::msg::PoseStamped> &msg, bool explicit_z);
     void triggerCallback(const std::shared_ptr<const geometry_msgs::msg::PoseStamped> &msg);
-    void odometryCallback(const std::shared_ptr<const nav_msgs::msg::Odometry> &msg,
-                          std::chrono::steady_clock::time_point received);
+    void odometryCallback(const std::shared_ptr<const nav_msgs::msg::Odometry> &msg);
     void swarmTrajsCallback(const std::shared_ptr<const traj_utils::msg::MultiBsplines> &msg);
     void BroadcastBsplineCallback(const std::shared_ptr<const traj_utils::msg::Bspline> &msg);
 
