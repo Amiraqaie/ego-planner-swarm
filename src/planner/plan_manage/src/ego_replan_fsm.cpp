@@ -653,6 +653,49 @@ namespace ego_planner
     }
   }
 
+  void EGOReplanFSM::resetActiveGoalDistance()
+  {
+    active_goal_min_distance_ = std::numeric_limits<double>::infinity();
+    active_goal_previous_odom_.reset();
+    active_goal_odom_received_.reset();
+  }
+
+  std::string EGOReplanFSM::missedWaypointDetail(double distance) const
+  {
+    return std::string("MISSED intermediate waypoint: closest measured distance ") +
+        (std::isfinite(distance) ? std::to_string(distance) + " m" : "unavailable (no valid odometry)") +
+        "; tolerance " + std::to_string(waypoint_passage_tolerance_) +
+        " m; continuing mission without recovery.";
+  }
+
+  void EGOReplanFSM::recordActiveGoalOdometry()
+  {
+    if (!active_reported_goal_ || !have_target_ || !have_odom_ ||
+        !odom_pos_.allFinite() || !px4_offboard_.ready())
+    {
+      active_goal_previous_odom_.reset();
+      active_goal_odom_received_.reset();
+      return;
+    }
+    const auto &p = active_reported_goal_->pose.position;
+    const Eigen::Vector3d goal(p.x, p.y, p.z);
+    const auto now = std::chrono::steady_clock::now();
+    double distance = (odom_pos_ - goal).norm();
+    if (active_goal_previous_odom_ && active_goal_odom_received_ &&
+        now - *active_goal_odom_received_ <= std::chrono::milliseconds(500))
+    {
+      const Eigen::Vector3d delta = odom_pos_ - *active_goal_previous_odom_;
+      if (delta.squaredNorm() > 1e-10 && delta.norm() <= 1.0)
+      {
+        const double f = std::clamp((goal - *active_goal_previous_odom_).dot(delta) / delta.squaredNorm(), 0.0, 1.0);
+        distance = std::min(distance, (*active_goal_previous_odom_ + f * delta - goal).norm());
+      }
+    }
+    active_goal_previous_odom_ = odom_pos_;
+    active_goal_odom_received_ = now;
+    active_goal_min_distance_ = std::min(active_goal_min_distance_, distance);
+  }
+
   void EGOReplanFSM::recordWaypointOdometry()
   {
     const auto &via = planner_manager_->global_data_.via_waypoint_;
@@ -734,8 +777,7 @@ namespace ego_planner
     }
     if (outbound >= waypoint_miss_progress_ &&
         distance > passage_min_distance_ + 0.05)
-      resolveWaypointPassage(false, "MISSED intermediate waypoint: closest measured distance " +
-          std::to_string(passage_min_distance_) + " m; continuing mission without recovery.");
+      resolveWaypointPassage(false, missedWaypointDetail(passage_min_distance_));
   }
 
   void EGOReplanFSM::publishGoalHeartbeat()
@@ -788,6 +830,7 @@ namespace ego_planner
   {
     reportGoal(active_reported_goal_, stage, detail);
     active_reported_goal_.reset();
+    resetActiveGoalDistance();
     joined_waypoint_route_ = false;
     final_arrival_wait_.reset();
     last_local_goal_status_.clear();
@@ -1011,6 +1054,7 @@ namespace ego_planner
       if (active_reported_goal_)
         finishReportedGoal(GoalStatus::CANCELED, "Replaced by a newer goal.");
       active_reported_goal_ = request.reported_goal;
+      resetActiveGoalDistance();
     }
     reportLocalGoal(GoalStatus::GLOBAL_READY, "Global route passed validation. Checking the next segment for flight.");
 
@@ -1143,7 +1187,11 @@ namespace ego_planner
     }
 
     resetPassageTracking();
-    recordWaypointOdometry();
+    // Carry the closest measured approach from the inbound flight into the
+    // via tracker; the continuation might be activated late in that flight.
+    passage_min_distance_ = active_goal_min_distance_;
+    passage_previous_odom_ = active_goal_previous_odom_;
+    passage_odom_received_ = active_goal_odom_received_;
     final_arrival_wait_.reset();
     waypoint_being_passed_ = std::move(active_reported_goal_);
     if (passed)
@@ -1152,6 +1200,7 @@ namespace ego_planner
       waypoint_being_passed_.reset();
     }
     active_reported_goal_ = request.reported_goal;
+    resetActiveGoalDistance();
     exact_global_goal_ = request.exact;
     joined_waypoint_route_ = true;
     have_target_ = true;
@@ -1279,6 +1328,7 @@ namespace ego_planner
 
     have_odom_ = true;
     latest_odom_received_ = std::chrono::steady_clock::now();
+    recordActiveGoalOdometry();
     recordWaypointOdometry();
   }
 
@@ -1704,23 +1754,27 @@ namespace ego_planner
           if (target_type_ != TARGET_TYPE::PRESET_TARGET)
           {
             if (planner_manager_->global_data_.via_waypoint_)
-              resolveWaypointPassage(false, "MISSED intermediate waypoint: closest measured distance " +
-                  std::to_string(passage_min_distance_) + " m; continuing mission without recovery.");
+              resolveWaypointPassage(passage_min_distance_ <= waypoint_passage_tolerance_,
+                  passage_min_distance_ <= waypoint_passage_tolerance_ ?
+                    "Odometry confirmed passage through this waypoint." :
+                    missedWaypointDetail(passage_min_distance_));
             const bool more_waypoints = !waypoint_queue_.empty() ||
                 (pending_global_goal_ && pending_global_goal_->via && !pending_global_goal_->reroute);
             const bool fresh_odom = have_odom_ && latest_odom_received_ &&
                 std::chrono::steady_clock::now() - *latest_odom_received_ <= std::chrono::milliseconds(500);
             const double arrival_distance = fresh_odom && odom_pos_.allFinite() ?
                 (odom_pos_ - end_pt_).norm() : std::numeric_limits<double>::infinity();
-            if (active_reported_goal_ && arrival_distance > waypoint_passage_tolerance_)
+            const double closest_distance = std::min(active_goal_min_distance_, arrival_distance);
+            const double completion_distance = more_waypoints ? closest_distance : arrival_distance;
+            if (active_reported_goal_ && completion_distance > waypoint_passage_tolerance_)
             {
               if (more_waypoints)
               {
-                const std::string warning = "MISSED intermediate waypoint: final segment odometry distance " +
-                    std::to_string(arrival_distance) + " m; continuing mission without recovery.";
+                const std::string warning = missedWaypointDetail(closest_distance);
                 RCLCPP_WARN(node_->get_logger(), "%s", warning.c_str());
                 reportGoal(active_reported_goal_, GoalStatus::CANCELED, warning);
                 active_reported_goal_.reset();
+                resetActiveGoalDistance();
                 joined_waypoint_route_ = false;
                 last_local_goal_status_.clear();
                 final_arrival_wait_.reset();

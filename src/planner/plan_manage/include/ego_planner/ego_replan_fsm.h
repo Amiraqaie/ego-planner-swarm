@@ -144,6 +144,12 @@ namespace ego_planner
     double final_arrival_timeout_ = 6.0;
     std::optional<std::chrono::steady_clock::time_point> latest_odom_received_;
     double passage_min_distance_ = std::numeric_limits<double>::infinity();
+    double active_goal_min_distance_ = std::numeric_limits<double>::infinity();
+    std::optional<Eigen::Vector3d> active_goal_previous_odom_;
+    std::optional<std::chrono::steady_clock::time_point> active_goal_odom_received_;
+    void resetActiveGoalDistance();
+    void recordActiveGoalOdometry();
+    std::string missedWaypointDetail(double distance) const;
     double passage_projection_time_ = 0.0;
     bool passage_projection_initialized_ = false;
     void dispatchNextWaypoint();

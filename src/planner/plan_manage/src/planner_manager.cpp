@@ -8,14 +8,14 @@ namespace ego_planner
 {
   namespace
   {
-  std::optional<double> waypointTime(UniformBspline &spline, const Eigen::Vector3d &point, double tolerance)
+  std::optional<double> closestWaypointTime(UniformBspline &spline, const Eigen::Vector3d &point)
   {
     const double duration = spline.getTimeSum();
     const double speed = spline.getDerivative().getMaxControlPointNorm();
     const double count = std::ceil(duration * std::max(speed, 0.1) / 0.05);
-    if (!std::isfinite(count) || count < 0.0 || count > 8192)
+    if (!std::isfinite(duration) || duration <= 0.0 || !std::isfinite(count) || count < 0.0)
       return std::nullopt;
-    const int intervals = std::max(1, static_cast<int>(count));
+    const int intervals = static_cast<int>(std::clamp(count, 1.0, 8192.0));
     double best_distance = std::numeric_limits<double>::infinity();
     double best_time = 0.0;
     for (int i = 0; i <= intervals; ++i)
@@ -28,7 +28,7 @@ namespace ego_planner
         best_time = t;
       }
     }
-    return best_distance <= tolerance ? std::optional<double>(best_time) : std::nullopt;
+    return std::isfinite(best_distance) ? std::optional<double>(best_time) : std::nullopt;
   }
   }
 
@@ -542,13 +542,8 @@ namespace ego_planner
     // save planned results
     if (grid_map_->searchCanceled())
       return false;
-    const auto &route = global_data_;
-    if (route.via_waypoint_ && route.local_reference_end_ >= route.via_time_ &&
-        !waypointTime(pos, *route.via_waypoint_, waypoint_planning_tolerance_))
-    {
-      local_planning_failure_ = "Local spline would bypass the previous waypoint.";
-      return false;
-    }
+    // Intermediate waypoint proximity is a mission observation, not a local
+    // spline acceptance constraint. Keep the existing safety checks above.
     local_planning_failure_.clear();
     updateTrajInfo(pos, rclcpp::Clock().now());
 
@@ -723,13 +718,8 @@ namespace ego_planner
       local_planning_failure_ = std::string("Handoff spline failed validation: ") + reason;
       return false;
     }
-    const auto &route = global_data_;
-    if (route.via_waypoint_ && route.local_reference_end_ >= route.via_time_ &&
-        !waypointTime(spline, *route.via_waypoint_, waypoint_planning_tolerance_))
-    {
-      local_planning_failure_ = "The handoff would bypass the previous waypoint.";
-      return false;
-    }
+    // Intermediate waypoint proximity is a mission observation, not a local
+    // spline acceptance constraint. Keep the existing safety checks above.
     // Keep the ID allocated by reboundReplan and retain the sampled time origin.
     --local_data_.traj_id_;
     updateTrajInfo(spline, handoff);
@@ -939,10 +929,12 @@ namespace ego_planner
       return reject(reason);
     if (route.via_waypoint_)
     {
-      const auto crossing = waypointTime(spline, *route.via_waypoint_, waypoint_planning_tolerance_);
-      if (!crossing)
-        return reject("optimized spline cuts past the previous waypoint");
-      route.via_time_ = *crossing;
+      // A safe reference may cut a corner. Retain the closest reference
+      // time for odometry-based missed-waypoint detection, without a radius gate.
+      const auto closest = closestWaypointTime(spline, *route.via_waypoint_);
+      if (!closest)
+        return reject("invalid spline samples for waypoint progress");
+      route.via_time_ = *closest;
     }
     route.setGlobalSpline(spline);
     global_optimizer_->logCostBreakdown("global", spline,
@@ -1038,13 +1030,13 @@ namespace ego_planner
     route.global_duration_ = duration;
     if (route.via_waypoint_)
     {
-      const auto crossing = waypointTime(spline, *route.via_waypoint_, waypoint_planning_tolerance_);
-      if (!crossing)
+      const auto closest = closestWaypointTime(spline, *route.via_waypoint_);
+      if (!closest)
       {
-        failure = "fallback spline bypasses the previous waypoint";
+        failure = "invalid fallback spline samples for waypoint progress";
         return false;
       }
-      route.via_time_ = *crossing;
+      route.via_time_ = *closest;
     }
     route.setGlobalSpline(spline);
     RCLCPP_INFO(rclcpp::get_logger("ego_planner.global_spline"),
