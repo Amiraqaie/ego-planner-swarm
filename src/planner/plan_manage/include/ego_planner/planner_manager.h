@@ -31,7 +31,8 @@ namespace ego_planner
 
     /* main planning interface */
     bool reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel, Eigen::Vector3d start_acc,
-                       Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed = true);
+                       Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed = true,
+                       double knot_scale = 1.0);
     bool canReuseLocalTrajectory(double elapsed) const;
     bool EmergencyStop(Eigen::Vector3d stop_pos);
     std::optional<GlobalTrajData> buildGlobalReference(
@@ -41,6 +42,11 @@ namespace ego_planner
         const std::function<void()> &on_fit,
         const std::optional<Eigen::Vector3d> &via = std::nullopt);
     bool prepareWaypointHandoff(const LocalTrajData &previous);
+    // Scheduled mode validates a finished candidate without editing controls.
+    bool validateScheduledHandoff(LocalTrajData &previous, const rclcpp::Time &handoff,
+                                  double validation_budget_ms);
+    bool validateHandoffWindow(LocalTrajData &trajectory, double begin, double end,
+                               double budget_ms, const char **reason);
     static void evaluateLocalCommand(LocalTrajData &trajectory, const rclcpp::Time &time,
                                      Eigen::Vector3d &position, Eigen::Vector3d &velocity,
                                      Eigen::Vector3d &acceleration);
@@ -87,6 +93,7 @@ namespace ego_planner
     int global_spline_retime_retries_ = 2;
     int global_spline_budget_ms_ = 15;
 
+    int local_refine_retime_retries_ = 2;
     std::string local_planning_failure_;
     // Separate storage for the local executor and the single global worker.
     std::vector<std::string> local_diagnostics_, global_diagnostics_;
@@ -118,7 +125,8 @@ namespace ego_planner
     void reparamBspline(UniformBspline &bspline, vector<Eigen::Vector3d> &start_end_derivative, double ratio, Eigen::MatrixXd &ctrl_pts, double &dt,
                         double &time_inc);
 
-    bool refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points);
+    bool refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points,
+                        const Eigen::Vector3d &start_position);
 
     // !SECTION stable
 

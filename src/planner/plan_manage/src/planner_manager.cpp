@@ -56,6 +56,9 @@ namespace ego_planner
     return out.str();
   }
 
+  void fixBoundary(Eigen::MatrixXd &q, double dt, const Eigen::Vector3d &position,
+                   const Eigen::Vector3d &velocity, const Eigen::Vector3d &acceleration, bool end);
+
   std::optional<double> closestWaypointTime(UniformBspline &spline, const Eigen::Vector3d &point)
   {
     const double duration = spline.getTimeSum();
@@ -216,7 +219,7 @@ namespace ego_planner
 
   bool EGOPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
-                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed)
+                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed, double knot_scale)
   {
     bspline_optimizer_->setGlobalTrackingReference({});
     static int count = 0;
@@ -240,7 +243,7 @@ namespace ego_planner
     rclcpp::Duration t_init(0, 0), t_opt(0, 0), t_refine(0, 0);
 
     // STEP 1: INIT. Leave room for acceleration and velocity limits.
-    double ts = localKnotInterval();
+    double ts = localKnotInterval() * knot_scale;
     vector<Eigen::Vector3d> point_set, start_end_derivatives;
     static bool flag_first_call = true, flag_force_polynomial = false;
     bool flag_regenerate = false;
@@ -402,6 +405,17 @@ namespace ego_planner
                         "Using randomized polynomial initialization.");
     Eigen::MatrixXd ctrl_pts, ctrl_pts_temp;
     UniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
+    if (ctrl_pts.rows() != 3 || ctrl_pts.cols() < 7 || !ctrl_pts.allFinite() ||
+        !std::isfinite(ts) || ts <= 0.0)
+    {
+      local_planning_failure_ = "Invalid local B-spline parameterization.";
+      return false;
+    }
+    // QR parameterization is least squares. Impose exact start P,V,A
+    // before rebound; L-BFGS excludes these three controls.
+    start_end_derivatives[0] = start_vel;
+    start_end_derivatives[2] = start_acc;
+    fixBoundary(ctrl_pts, ts, start_pt, start_vel, start_acc, false);
 
     const auto tracking_logger = rclcpp::get_logger("ego_planner.global_tracking");
     const char *tracking_reason = "disabled by configuration";
@@ -523,7 +537,7 @@ namespace ego_planner
         {
           note("Global-geometry seed exhausted; retrying original polynomial seed.");
           const bool success = reboundReplan(start_pt, start_vel, start_acc, local_target_pt,
-                                               local_target_vel, true, flag_randomPolyTraj, false);
+                                               local_target_vel, true, flag_randomPolyTraj, false, knot_scale);
           if (!success && guide_failed)
             local_planning_failure_ = failure;
           return success;
@@ -545,36 +559,46 @@ namespace ego_planner
 
         double ratio;
         bool flag_step_2_success = true;
-        if (!pos.checkFeasibility(ratio, false))
+        int retime_attempt = 0;
+        while (!pos.checkFeasibility(ratio, false))
         {
-          note("Velocity/acceleration feasibility check failed; retiming ratio=" + std::to_string(ratio) + " and refining.");
+          if (grid_map_->searchCanceled() || !std::isfinite(ratio) ||
+              ratio <= 1.0 || retime_attempt >= local_refine_retime_retries_)
+          {
+            flag_step_2_success = false;
+            note("[KINEMATICS] Local hard feasibility failed; retiming budget exhausted or invalid ratio.");
+            break;
+          }
+          ++retime_attempt;
+          note("[KINEMATICS] Local retiming attempt " + std::to_string(retime_attempt) + "/" +
+               std::to_string(local_refine_retime_retries_) + "; checker ratio=" + std::to_string(ratio) +
+               "; exact start boundary retained.");
           note("[KINEMATICS] Local before refinement: " +
                feasibilityDetails(pos, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
-          cout << "Need to reallocate time." << endl;
-
           Eigen::MatrixXd optimal_control_points;
-          flag_step_2_success = refineTrajAlgo(pos, start_end_derivatives, ratio, ts, optimal_control_points);
-          if (flag_step_2_success)
-          {
-            note("Time reallocation and refinement succeeded.");
-            pos = UniformBspline(optimal_control_points, 3, ts);
-            // Diagnostic only: do not change the existing refinement acceptance.
-            note("[KINEMATICS] Local after refinement: " +
-                 feasibilityDetails(pos, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
-          }
+          flag_step_2_success = refineTrajAlgo(pos, start_end_derivatives, 1.02 * ratio, ts,
+                                               optimal_control_points, start_pt);
+          if (!flag_step_2_success)
+            break;
+          pos = UniformBspline(optimal_control_points, 3, ts);
+          pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+          note("[KINEMATICS] Local after refinement: " +
+               feasibilityDetails(pos, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+          if (pos.checkFeasibility(ratio, false))
+            note("Time reallocation, refinement and hard kinematic validation succeeded.");
         }
 
         if (!flag_step_2_success)
         {
-          local_planning_failure_ = "Local feasibility refinement failed.";
-          note("Retimed spline refinement failed its safety check.");
+          local_planning_failure_ = "Local refinement or hard kinematic validation failed.";
+          note("Local candidate rejected; refinement or final hard feasibility check failed.");
           if (retryWithoutTracking())
             continue;
           if (route_seed)
           {
             note("Refinement fallback: retry original polynomial seed.");
             return reboundReplan(start_pt, start_vel, start_acc, local_target_pt, local_target_vel,
-                                 true, flag_randomPolyTraj, false);
+                                 true, flag_randomPolyTraj, false, knot_scale);
           }
           printf("\033[34mThis refined trajectory hits obstacles. It doesn't matter if appeares occasionally. But if continously appearing, Increase parameter \"lambda_fitness\".\n\033[0m");
           continous_failures_count_++;
@@ -619,8 +643,29 @@ namespace ego_planner
     // save planned results
     if (grid_map_->searchCanceled())
       return false;
-    // Intermediate waypoint proximity is a mission observation, not a local
-    // spline acceptance constraint. Keep the existing safety checks above.
+    // Verify exact boundary and hard limits even after successful refinement.
+    // The local optimizer's soft feasibility cost is not an acceptance test.
+    pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+    double final_ratio;
+    if (!pos.getControlPoint().allFinite() || !pos.checkFeasibility(final_ratio, false))
+    {
+      local_planning_failure_ = "Final local spline failed hard kinematic validation.";
+      note("[KINEMATICS] Final local rejection: " +
+           feasibilityDetails(pos, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+      return false;
+    }
+    const Eigen::Vector3d actual_p = pos.evaluateDeBoorT(0.0);
+    const Eigen::Vector3d actual_v = pos.getDerivative().evaluateDeBoorT(0.0);
+    const Eigen::Vector3d actual_a = pos.getDerivative().getDerivative().evaluateDeBoorT(0.0);
+    if (!actual_p.allFinite() || !actual_v.allFinite() || !actual_a.allFinite() ||
+        (actual_p - start_pt).norm() > 1e-6 || (actual_v - start_vel).norm() > 1e-6 ||
+        (actual_a - start_acc).norm() > 1e-6)
+    {
+      local_planning_failure_ = "Final local spline did not retain the exact start boundary.";
+      note("[KINEMATICS] Final local P/V/A continuity check failed.");
+      return false;
+    }
+    // Intermediate waypoint proximity is not an acceptance constraint.
     if (diagnostics.local_attempts > 0 || diagnostics.local_failures > 0)
       note("Local collision guides: A* attempts=" + std::to_string(diagnostics.local_attempts) +
            ", failures=" + std::to_string(diagnostics.local_failures) +
@@ -834,6 +879,57 @@ namespace ego_planner
     --local_data_.traj_id_;
     updateTrajInfo(spline, handoff);
     return true;
+  }
+
+  bool EGOPlannerManager::validateScheduledHandoff(LocalTrajData &previous,
+      const rclcpp::Time &handoff, double validation_budget_ms)
+  {
+    auto &candidate = local_data_.position_traj_;
+    Eigen::Vector3d p, v, a;
+    evaluateLocalCommand(previous, handoff, p, v, a);
+    const Eigen::Vector3d cp = candidate.evaluateDeBoorT(0.0);
+    const Eigen::Vector3d cv = candidate.getDerivative().evaluateDeBoorT(0.0);
+    const Eigen::Vector3d ca = candidate.getDerivative().getDerivative().evaluateDeBoorT(0.0);
+    const double pe = (cp - p).norm(), ve = (cv - v).norm(), ae = (ca - a).norm();
+    local_diagnostics_.push_back("[HANDOFF] Exact scheduled boundary errors: P=" +
+        std::to_string(pe) + " m, V=" + std::to_string(ve) + " m/s, A=" +
+        std::to_string(ae) + " m/s^2; no post-optimization control edits.");
+    if (!std::isfinite(pe) || !std::isfinite(ve) || !std::isfinite(ae) ||
+        pe > 1e-6 || ve > 1e-6 || ae > 1e-6)
+    {
+      local_planning_failure_ = "Scheduled handoff boundary continuity failed.";
+      return false;
+    }
+    candidate.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+    double ratio;
+    if (!candidate.checkFeasibility(ratio, false))
+    {
+      local_diagnostics_.push_back("[KINEMATICS] Scheduled candidate: " +
+          feasibilityDetails(candidate, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+      local_planning_failure_ = "Scheduled handoff failed hard kinematic validation.";
+      return false;
+    }
+    const char *reason = "invalid collision interval";
+    if (!validateHandoffWindow(local_data_, 0.0, local_data_.duration_, validation_budget_ms, &reason))
+    {
+      local_planning_failure_ = std::string("Scheduled handoff collision validation failed: ") + reason;
+      return false;
+    }
+    local_data_.start_time_ = handoff;
+    local_diagnostics_.push_back("[KINEMATICS] Scheduled candidate passed: " +
+        feasibilityDetails(candidate, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+    return true;
+  }
+
+  bool EGOPlannerManager::validateHandoffWindow(LocalTrajData &trajectory, double begin, double end,
+      double budget_ms, const char **reason)
+  {
+    if (end <= begin)
+      return true;
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double, std::milli>(budget_ms));
+    return validateGlobalSpline(*grid_map_, trajectory.position_traj_, begin, end, deadline, reason);
   }
 
   bool EGOPlannerManager::validateGlobalSpline(GridMap &map, UniformBspline &spline, double begin, double end,
@@ -1502,7 +1598,8 @@ namespace ego_planner
                                 route.global_duration_, deadline, reason);
   }
 
-  bool EGOPlannerManager::refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points)
+  bool EGOPlannerManager::refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points,
+                                        const Eigen::Vector3d &start_position)
   {
     double t_inc;
 
@@ -1510,6 +1607,13 @@ namespace ego_planner
 
     // std::cout << "ratio: " << ratio << std::endl;
     reparamBspline(traj, start_end_derivative, ratio, ctrl_pts, ts, t_inc);
+    if (ctrl_pts.rows() != 3 || ctrl_pts.cols() < 7 || !ctrl_pts.allFinite() ||
+        !std::isfinite(ts) || ts <= 0.0)
+      return false;
+    // The new knot interval changes the boundary-control-point equations.
+    // Reconstruct P,V,A before refinement, never after the solver.
+    fixBoundary(ctrl_pts, ts, start_position, start_end_derivative[0],
+                start_end_derivative[2], false);
 
     auto *optimizer = bspline_optimizer_.get();
     traj = UniformBspline(ctrl_pts, 3, ts);
