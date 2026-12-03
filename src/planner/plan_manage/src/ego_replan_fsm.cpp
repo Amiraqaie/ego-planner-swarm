@@ -819,6 +819,44 @@ namespace ego_planner
     }
   }
 
+  void EGOReplanFSM::reportDiagnostic(
+      const std::optional<geometry_msgs::msg::PoseStamped> &goal, uint8_t stage, const std::string &detail)
+  {
+    if (!goal || detail.empty())
+      return;
+    GoalStatus update;
+    update.goal = *goal;
+    update.stage = stage;
+    update.detail = "[DIAG] " + detail;
+    std::lock_guard<std::mutex> lock(goal_feedback_mutex_);
+    // Diagnostics are events, not state transitions.
+    const auto now = std::chrono::steady_clock::now();
+    if (last_diagnostic_goal_ == goal && last_diagnostic_ == detail &&
+        now - last_diagnostic_time_ < std::chrono::seconds(2))
+      return;
+    last_diagnostic_goal_ = goal;
+    last_diagnostic_ = detail;
+    last_diagnostic_time_ = now;
+    goal_status_pub_->publish(update);
+  }
+
+  void EGOReplanFSM::reportLocalDiagnostics(
+      const std::optional<geometry_msgs::msg::PoseStamped> &goal, bool accepted, const std::string &context)
+  {
+    const auto &events = planner_manager_->localDiagnostics();
+    if (events.empty() && accepted)
+      return;
+    std::string detail = context;
+    for (const auto &event : events)
+      detail += "\n  - " + event;
+    if (!accepted)
+      detail += "\n  - Candidate failed: " + (planner_manager_->localPlanningFailure().empty() ?
+          std::string("handoff/publication refused or planning canceled") : planner_manager_->localPlanningFailure());
+    else
+      detail += "\n  - Candidate published.";
+    reportDiagnostic(goal, accepted ? GoalStatus::TRAJECTORY_READY : GoalStatus::LOCAL_RETRY, detail);
+  }
+
   void EGOReplanFSM::reportLocalGoal(uint8_t stage, const std::string &detail)
   {
     if (detail.empty() || detail == last_local_goal_status_)
@@ -944,6 +982,8 @@ namespace ego_planner
       {
         if (activateContinuation(request, *prepared_continuation_))
         {
+          reportDiagnostic(request.reported_goal, GoalStatus::TRAJECTORY_READY,
+              "[HANDOFF] Accepted on attempt " + std::to_string(handoff_attempts_ + 1) + "/5.");
           prepared_continuation_.reset();
           pending_global_goal_.reset();
           return;
@@ -955,6 +995,10 @@ namespace ego_planner
           return;  // Offboard loss may have cleared the request.
         RCLCPP_WARN(node_->get_logger(), "Continuous join attempt %u failed: %s",
                     handoff_attempts_ + 1, planner_manager_->localPlanningFailure().c_str());
+        reportDiagnostic(request.reported_goal, GoalStatus::LOCAL_RETRY,
+            "[HANDOFF] Attempt " + std::to_string(handoff_attempts_ + 1) + "/5 failed: " +
+            (planner_manager_->localPlanningFailure().empty() ? std::string("handoff preconditions or publication not satisfied") :
+             planner_manager_->localPlanningFailure()) + "; previous trajectory retained.");
         if (++handoff_attempts_ < 5)
         {
           if (handoff_attempts_ == 1)
@@ -1002,9 +1046,14 @@ namespace ego_planner
         if (request.reroute && !have_target_)
           return;
 
+        for (const auto &event : result.diagnostics)
+          reportDiagnostic(request.reported_goal, GoalStatus::GLOBAL_FIT, "[GLOBAL] " + event);
         const char *reason = result.failure.empty() ? "no valid global B-spline produced" : result.failure.c_str();
         if (result.route && planner_manager_->validateGlobalReference(*result.route, &reason))
         {
+          reportDiagnostic(request.reported_goal, GoalStatus::GLOBAL_READY,
+              "[GLOBAL] Full reference passed live-map validation; duration=" +
+              std::to_string(result.route->global_duration_) + " s.");
           if ((!request.via && !request.continuous_replacement) || request.reroute)
             activateGlobalReference(request, std::move(*result.route));
           else
@@ -1018,6 +1067,9 @@ namespace ego_planner
         }
         else
         {
+          reportDiagnostic(request.reported_goal, GoalStatus::GLOBAL_FIT,
+              std::string(result.route ? "[GLOBAL] Live-map validation failed: " :
+                                         "[GLOBAL] Search/fitting failed: ") + reason);
           if (request.continuous_replacement)
             fallbackReplacement(request, reason);
           else if (request.via && !request.reroute)
@@ -1082,6 +1134,7 @@ namespace ego_planner
                     reportGoal(request.reported_goal, GoalStatus::GLOBAL_FIT,
                                "Smoothing the route and checking obstacle clearance.");
                 }, request.via);
+            result.diagnostics = planner_manager_->globalDiagnostics();
             return result;
           });
       global_job_superseded_ = false;
@@ -1250,6 +1303,7 @@ namespace ego_planner
     getLocalTarget();
 
     manager.grid_map_->setSearchCancellation(local_cancel_);
+    manager.resetLocalDiagnostics();
     const bool planned = manager.reboundReplan(start_pt_, start_vel_, start_acc_,
         local_target_pt_, local_target_vel_, true, false);
     manager.grid_map_->setSearchCancellation(nullptr);
@@ -1261,6 +1315,7 @@ namespace ego_planner
     // mission ID. A separate new-goal notification would clear the server.
     if (!handoff_ready || !publishLocalSpline(generation))
     {
+      reportLocalDiagnostics(request.reported_goal, false, "[LOCAL/HANDOFF] Candidate not activated");
       goal_reference_traj_id_ = previous_goal_id;
       manager.global_data_ = std::move(old_route);
       live = std::move(previous);
@@ -1271,6 +1326,7 @@ namespace ego_planner
       return false;
     }
 
+    reportLocalDiagnostics(request.reported_goal, true, "[LOCAL/HANDOFF] Candidate activated");
     resetPassageTracking();
     final_arrival_wait_.reset();
     if (!replacing)
@@ -2021,6 +2077,8 @@ namespace ego_planner
       return (rclcpp::Clock().now() - info->start_time_).seconds();
     };
     const auto replan_from_odometry = [this, trial_times] {
+      reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
+          "[REPLAN] Previous spline expired or has insufficient samples; restarting local planning from odometry.");
       RCLCPP_INFO(node_->get_logger(), "Previous local spline has expired or has insufficient samples. Replanning from odometry.");
       return planFromGlobalTraj(trial_times);
     };
@@ -2040,9 +2098,15 @@ namespace ego_planner
       if (have_target_ && !planner_manager_->canReuseLocalTrajectory(elapsed()))
         return replan_from_odometry();
 
+      reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
+          "[REPLAN] Previous-spline initialization failed: " + planner_manager_->localPlanningFailure() +
+          "; retry with polynomial/global-geometry initialization.");
       success = callReboundReplan(true, false);
       if (!success)
       {
+        reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
+            "[REPLAN] Polynomial/global-geometry attempt failed: " + planner_manager_->localPlanningFailure() +
+            "; retry randomized initialization.");
         for (int i = 0; i < trial_times; i++)
         {
           success = callReboundReplan(true, true);
@@ -2073,6 +2137,7 @@ namespace ego_planner
     /* ---------- check lost of depth ---------- */
     if (map->getOdomDepthTimeout())
     {
+      reportDiagnostic(active_reported_goal_, GoalStatus::SAFETY_STOP, "[SAFETY] Odometry/depth input timed out; emergency stop.");
       RCLCPP_ERROR(node_->get_logger(), "Depth Lost! EMERGENCY_STOP");
 
       enable_fail_safe_ = false;
@@ -2121,6 +2186,10 @@ namespace ego_planner
 
       if (occ)
       {
+        reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
+            "[SAFETY] Predicted trajectory collision/invalid point in " + std::to_string(t - t_cur) +
+            " s at (" + std::to_string(position.x()) + ", " + std::to_string(position.y()) +
+            ", " + std::to_string(position.z()) + "); attempting local avoidance.");
 
         if (planFromCurrentTraj()) // Make a chance
         {
@@ -2134,6 +2203,9 @@ namespace ego_planner
             return;  // Offboard cancellation already reset the FSM.
           if (t - t_cur < emergency_time_) // 0.8s of emergency time
           {
+            reportDiagnostic(active_reported_goal_, GoalStatus::SAFETY_STOP,
+                "[SAFETY] Local avoidance failed; predicted collision inside emergency horizon. Reason: " +
+                planner_manager_->localPlanningFailure());
             RCLCPP_WARN(node_->get_logger(), "Suddenly discovered obstacles. emergency stop! time=%f", t - t_cur);
 
             changeFSMExecState(EMERGENCY_STOP, "SAFETY");
@@ -2178,6 +2250,7 @@ namespace ego_planner
 
     auto map = planner_manager_->grid_map_;
     map->setSearchCancellation(local_cancel_);
+    manager.resetLocalDiagnostics();
     bool plan_and_refine_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
     map->setSearchCancellation(nullptr);
@@ -2195,11 +2268,18 @@ namespace ego_planner
 
     cout << "refine_success=" << plan_and_refine_success << endl;
 
+    const auto diagnostic_goal = active_reported_goal_ ? active_reported_goal_ :
+        (pending_global_goal_ ? pending_global_goal_->reported_goal : std::nullopt);
     if (plan_and_refine_success && !publishLocalSpline(offboard_generation))
     {
+      reportLocalDiagnostics(diagnostic_goal, false, "[LOCAL] Publication refused");
       px4_offboard_.poll();
       return false;
     }
+    reportLocalDiagnostics(diagnostic_goal, plan_and_refine_success,
+        std::string("[LOCAL] ") + (flag_use_poly_init ?
+            (flag_randomPolyTraj ? "Randomized initialization requested" : "Polynomial/global geometry initialization") :
+            "Previous-spline initialization"));
 
     if (plan_and_refine_success)
       reportLocalGoal(GoalStatus::TRAJECTORY_READY, px4_offboard_.ready() ?

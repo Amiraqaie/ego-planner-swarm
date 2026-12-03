@@ -121,6 +121,7 @@ namespace ego_planner
     {
       std::optional<GlobalTrajData> route;
       std::string failure;
+      std::vector<std::string> diagnostics;
     };
     using GoalStatus = ego_planner_interfaces::msg::GoalStatus;
     std::future<GlobalResult> global_job_;
@@ -130,6 +131,13 @@ namespace ego_planner
     void reportGoal(const std::optional<geometry_msgs::msg::PoseStamped> &goal,
                     uint8_t stage, const std::string &detail);
     void reportLocalGoal(uint8_t stage, const std::string &detail);
+    void reportDiagnostic(const std::optional<geometry_msgs::msg::PoseStamped> &goal,
+                          uint8_t stage, const std::string &detail);
+    void reportLocalDiagnostics(const std::optional<geometry_msgs::msg::PoseStamped> &goal,
+                                bool accepted, const std::string &context);
+    std::string last_diagnostic_;
+    std::optional<geometry_msgs::msg::PoseStamped> last_diagnostic_goal_;
+    std::chrono::steady_clock::time_point last_diagnostic_time_;
     void finishReportedGoal(uint8_t stage, const std::string &detail);
     bool global_job_superseded_ = false;
 

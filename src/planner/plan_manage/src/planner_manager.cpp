@@ -177,6 +177,7 @@ namespace ego_planner
     if (grid_map_->searchCanceled())
       return false;
     local_planning_failure_ = "Could not build a usable initial local trajectory.";
+    const auto note = [&](const std::string &detail) { local_diagnostics_.push_back(detail); };
     if ((start_pt - local_target_pt).norm() < 0.2)
     {
       local_planning_failure_ = "Local target is within 0.20 m of the planning start.";
@@ -269,7 +270,10 @@ namespace ego_planner
 
         const double t_cur = (rclcpp::Clock().now() - local_data_.start_time_).seconds();
         if (!canReuseLocalTrajectory(t_cur))
+        {
+          local_planning_failure_ = "Previous local spline expired or has insufficient samples.";
           return false;
+        }
 
         vector<double> pseudo_arc_length{0.0};
         vector<Eigen::Vector3d> segment_point{local_data_.position_traj_.evaluateDeBoorT(t_cur)};
@@ -333,6 +337,7 @@ namespace ego_planner
 
         if (point_set.size() > pp_.planning_horizen_ / pp_.ctrl_pt_dist * 3) // The initial path is unnormally too long!
         {
+          note("Previous-spline seed exceeds allowed sample count; regenerating polynomial seed.");
           flag_force_polynomial = true;
           flag_regenerate = true;
         }
@@ -342,6 +347,11 @@ namespace ego_planner
     // 将轨迹变为B样条轨迹
     global_data_.local_knot_reference_times_.clear();
     const bool route_seed = allow_route_seed && polynomial_seed && sampleGridRoute(start_pt, local_target_pt, point_set);
+    if (allow_route_seed && polynomial_seed && !route_seed && global_data_.hasSmoothReference())
+      note("Global reference subsection could not seed local spline; using original polynomial initialization.");
+    if (flag_randomPolyTraj && polynomial_seed)
+      note(route_seed ? "Random polynomial requested, but global geometry supplied the seed." :
+                        "Using randomized polynomial initialization.");
     Eigen::MatrixXd ctrl_pts, ctrl_pts_temp;
     UniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
 
@@ -365,6 +375,8 @@ namespace ego_planner
     RCLCPP_DEBUG(tracking_logger, "Global tracking %s (%s)",
         bspline_optimizer_->hasGlobalTrackingReference() ? "active" : "inactive", tracking_reason);
 
+    if (bspline_optimizer_->globalTrackingEnabled() && !bspline_optimizer_->hasGlobalTrackingReference())
+      note(std::string("Global tracking unavailable: ") + tracking_reason + "; optimizing without tracking.");
     Eigen::MatrixXd original_control_points;
     if (bspline_optimizer_->hasGlobalTrackingReference())
       original_control_points = ctrl_pts;
@@ -375,6 +387,7 @@ namespace ego_planner
       bspline_optimizer_->setGlobalTrackingReference({});
       ctrl_pts = original_control_points;
       ts = original_ts;
+      note("Retrying identical seed with global tracking cost disabled.");
       RCLCPP_WARN(tracking_logger, "Tracking attempt failed; retrying the same seed without tracking");
       return true;
     };
@@ -451,10 +464,16 @@ namespace ego_planner
         const std::string failure = guide_failed ?
             "No clear way around an obstacle on the next segment. Trying another local path." :
             std::string("The next flight segment needs another attempt: ") + bspline_optimizer_->reboundFailureReason() + ".";
+        const auto &d = bspline_optimizer_->replanDiagnostics();
+        note(std::string("Rebound failed: ") + bspline_optimizer_->reboundFailureReason() +
+             "; local A* attempts=" + std::to_string(d.local_attempts) +
+             ", failures=" + std::to_string(d.local_failures) +
+             ", reused guides=" + std::to_string(d.reuse_successes) + ".");
         if (retryWithoutTracking())
           continue;
         if (route_seed)
         {
+          note("Global-geometry seed exhausted; retrying original polynomial seed.");
           const bool success = reboundReplan(start_pt, start_vel, start_acc, local_target_pt,
                                                local_target_vel, true, flag_randomPolyTraj, false);
           if (!success && guide_failed)
@@ -480,22 +499,30 @@ namespace ego_planner
         bool flag_step_2_success = true;
         if (!pos.checkFeasibility(ratio, false))
         {
+          note("Velocity/acceleration feasibility check failed; retiming ratio=" + std::to_string(ratio) + " and refining.");
           cout << "Need to reallocate time." << endl;
 
           Eigen::MatrixXd optimal_control_points;
           flag_step_2_success = refineTrajAlgo(pos, start_end_derivatives, ratio, ts, optimal_control_points);
           if (flag_step_2_success)
+          {
+            note("Time reallocation and refinement succeeded.");
             pos = UniformBspline(optimal_control_points, 3, ts);
+          }
         }
 
         if (!flag_step_2_success)
         {
           local_planning_failure_ = "Local feasibility refinement failed.";
+          note("Retimed spline refinement failed its safety check.");
           if (retryWithoutTracking())
             continue;
           if (route_seed)
+          {
+            note("Refinement fallback: retry original polynomial seed.");
             return reboundReplan(start_pt, start_vel, start_acc, local_target_pt, local_target_vel,
                                  true, flag_randomPolyTraj, false);
+          }
           printf("\033[34mThis refined trajectory hits obstacles. It doesn't matter if appeares occasionally. But if continously appearing, Increase parameter \"lambda_fitness\".\n\033[0m");
           continous_failures_count_++;
           return false;
@@ -541,6 +568,14 @@ namespace ego_planner
       return false;
     // Intermediate waypoint proximity is a mission observation, not a local
     // spline acceptance constraint. Keep the existing safety checks above.
+    if (diagnostics.local_attempts > 0 || diagnostics.local_failures > 0)
+      note("Local collision guides: A* attempts=" + std::to_string(diagnostics.local_attempts) +
+           ", failures=" + std::to_string(diagnostics.local_failures) +
+           ", reused guides=" + std::to_string(diagnostics.reuse_successes) + ".");
+    if (!local_diagnostics_.empty())
+      note(std::string("Local optimization accepted; final seed=") +
+           (route_seed ? "global geometry" : (polynomial_seed ? "original polynomial" : "previous spline")) +
+           "; duration=" + std::to_string(duration) + " s (before handoff/publication).");
     local_planning_failure_.clear();
     updateTrajInfo(pos, rclcpp::Clock().now());
 
@@ -1057,19 +1092,47 @@ namespace ego_planner
     const auto optimization_deadline = deadline - fallback_reserve;
     const auto first_deadline = retry ? std::min(optimization_deadline, start + budget / 2) :
                                         optimization_deadline;
+    const auto note = [&](const std::string &detail) { global_diagnostics_.push_back(detail); };
     if (optimizeGlobalSpline(map, route, seed, derivatives, false, first_deadline, failure))
+    {
+      note("Primary optimized global B-spline accepted on planning snapshot.");
       return true;
-
-    if (retry && Clock::now() < optimization_deadline &&
-        optimizeGlobalSpline(map, route, raw, derivatives, true, optimization_deadline, failure))
-      return true;
+    }
+    note("Primary global B-spline failed: " + failure);
+    if (retry && Clock::now() < optimization_deadline)
+    {
+      note("Fallback G1: adaptive optimization on raw route.");
+      if (optimizeGlobalSpline(map, route, raw, derivatives, true, optimization_deadline, failure))
+      {
+        note("Fallback G1 succeeded: adaptive global B-spline.");
+        return true;
+      }
+      note("Fallback G1 failed: " + failure);
+    }
+    else
+      note(retry ? "Fallback G1 skipped: optimization budget exhausted." : "Fallback G1 disabled by configuration.");
 
     const std::string optimization_failure = failure;
-    if (Clock::now() < deadline &&
-        (fitSegmentSpline(map, route, seed, seed_times, deadline, failure) ||
-         (different_seed && Clock::now() < deadline &&
-          fitSegmentSpline(map, route, raw, route.raw_times_, deadline, failure))))
-      return true;
+    if (Clock::now() < deadline)
+    {
+      note("Fallback G2: conservative cubic B-spline on selected seed.");
+      if (fitSegmentSpline(map, route, seed, seed_times, deadline, failure))
+      {
+        note("Fallback G2 succeeded: conservative cubic global B-spline.");
+        return true;
+      }
+      note("Fallback G2 failed: " + failure);
+      if (different_seed && Clock::now() < deadline)
+      {
+        note("Fallback G3: conservative cubic B-spline on raw A* route.");
+        if (fitSegmentSpline(map, route, raw, route.raw_times_, deadline, failure))
+        {
+          note("Fallback G3 succeeded: raw-route conservative cubic B-spline.");
+          return true;
+        }
+        note("Fallback G3 failed: " + failure);
+      }
+    }
 
     if (Clock::now() >= deadline)
       failure = "global spline budget expired before a fallback passed validation";
@@ -1258,6 +1321,9 @@ namespace ego_planner
       route.simplified_times_ = std::move(simplified_times);
     }
     route.progress_position_ = start_pos;
+    global_diagnostics_.push_back(simplified_clear ?
+        "Selected validated simplified A* geometry for global fitting." :
+        "Using raw A* geometry; no shorter validated seed available.");
     const auto &seed = simplified_clear ? route.simplified_route_ : route.raw_route_;
     const auto &seed_times = simplified_clear ? route.simplified_times_ : route.raw_times_;
     return fitGlobalSeeds(map, route, seed, seed_times,
@@ -1270,6 +1336,7 @@ namespace ego_planner
       const Eigen::Vector3d &goal, bool exact, bool use_astar, std::string &failure,
       const std::function<void()> &on_fit, const std::optional<Eigen::Vector3d> &via)
   {
+    global_diagnostics_.clear();
     GlobalTrajData route;
     auto &optimizer = *global_optimizer_;
     optimizer.setEnvironment(map);
@@ -1282,11 +1349,17 @@ namespace ego_planner
       vector<Eigen::Vector3d> path, raw;
       bool reached = map->searchFreePath(start, via ? *via : goal, path, via.has_value() || exact,
           std::chrono::steady_clock::time_point::max(), nullptr, &raw);
+      global_diagnostics_.push_back(std::string("A* ") + (via ? "inbound leg (current -> intermediate)" : "current -> destination") +
+          (reached ? " reached requested endpoint" : " did not reach requested endpoint") +
+          "; path points=" + std::to_string(path.size()) + ", raw points=" + std::to_string(raw.size()) + ".");
       if (via && reached)
       {
         vector<Eigen::Vector3d> onward, raw_onward;
         reached = map->searchFreePath(*via, goal, onward, true,
             std::chrono::steady_clock::time_point::max(), nullptr, &raw_onward);
+        global_diagnostics_.push_back(std::string("A* outbound leg (intermediate -> destination): ") +
+            (reached ? "reached endpoint" : "failed to reach endpoint") +
+            "; path points=" + std::to_string(onward.size()) + ", raw points=" + std::to_string(raw_onward.size()) + ".");
         if (reached && onward.size() >= 2 && raw_onward.size() >= 2)
         {
           // Keep the old waypoint as the common endpoint of the two A* legs.

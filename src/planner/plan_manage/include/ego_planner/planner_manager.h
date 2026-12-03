@@ -45,6 +45,9 @@ namespace ego_planner
                                      Eigen::Vector3d &position, Eigen::Vector3d &velocity,
                                      Eigen::Vector3d &acceleration);
     const std::string &localPlanningFailure() const { return local_planning_failure_; }
+    void resetLocalDiagnostics() { local_diagnostics_.clear(); }
+    const std::vector<std::string> &localDiagnostics() const { return local_diagnostics_; }
+    const std::vector<std::string> &globalDiagnostics() const { return global_diagnostics_; }
     bool validateGlobalReference(GlobalTrajData &route, const char **reason);
 
     bool adaptiveGlobalSplineEnabled() const { return global_spline_adaptive_enabled_; }
@@ -85,6 +88,8 @@ namespace ego_planner
     int global_spline_budget_ms_ = 15;
 
     std::string local_planning_failure_;
+    // Separate storage for the local executor and the single global worker.
+    std::vector<std::string> local_diagnostics_, global_diagnostics_;
 
     int continous_failures_count_{0};
 
