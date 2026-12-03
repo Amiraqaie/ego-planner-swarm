@@ -1151,7 +1151,7 @@ namespace ego_planner
     {
       const auto now = std::chrono::steady_clock::now();
       const bool fresh = have_odom_ && latest_odom_received_ &&
-          now - *latest_odom_received_ <= std::chrono::milliseconds(500);
+          std::chrono::duration<double>(now - *latest_odom_received_).count() <= odom_timeout_s_;
       if (!px4_offboard_.ready() || planner_manager_->grid_map_->getOdomDepthTimeout() ||
           now >= replacement_stop_deadline_)
       {
@@ -1337,6 +1337,12 @@ namespace ego_planner
   bool EGOReplanFSM::validateScheduledCandidate(LocalTrajData &previous, const rclcpp::Time &handoff)
   {
     auto &manager = *planner_manager_;
+    const auto sensing_failure = sensingFailureReason();
+    if (!sensing_failure.empty())
+    {
+      manager.setLocalPlanningFailure(sensing_failure);
+      return false;
+    }
     const double remaining = (handoff - rclcpp::Clock().now()).seconds();
     if (remaining < handoff_min_publish_lead_)
     {
@@ -1439,6 +1445,7 @@ namespace ego_planner
             abortScheduledHandoff(std::string("canceled candidate but predecessor unsafe: ") + reason);
             return true;
           }
+          const auto superseded_goal = active_reported_goal_;
           candidate = std::move(*scheduled_previous_);
           if (scheduled_previous_route_)
             planner_manager_->global_data_ = std::move(*scheduled_previous_route_);
@@ -1455,7 +1462,7 @@ namespace ego_planner
           joined_waypoint_route_ = scheduled_previous_joined_;
           pending_swarm_publish_.reset();
           clearScheduledState();
-          reportDiagnostic(active_reported_goal_, GoalStatus::GLOBAL_READY,
+          reportDiagnostic(superseded_goal, GoalStatus::GLOBAL_READY,
               "[HANDOFF] Buffered ID=" + std::to_string(canceled_id) +
               " canceled; predecessor ID=" + std::to_string(active_id) +
               " retained. No emergency hold required.");
@@ -1569,12 +1576,15 @@ namespace ego_planner
              << start_vel_.transpose() << "), A=(" << start_acc_.transpose() << ").";
       reportDiagnostic(request.reported_goal, GoalStatus::GLOBAL_READY, detail.str());
     }
-    const bool planned = manager.reboundReplan(start_pt_, start_vel_, start_acc_,
+    bool planned = manager.reboundReplan(start_pt_, start_vel_, start_acc_,
         local_target_pt_, local_target_vel_, true, false, true, scale);
     manager.grid_map_->setSearchCancellation(nullptr);
     manager.grid_map_->setSearchDeadline(std::chrono::steady_clock::time_point::max());
-    if (!planned && std::chrono::steady_clock::now() >= local_cycle_deadline_)
+    if (std::chrono::steady_clock::now() >= local_cycle_deadline_)
+    {
+      planned = false;
       manager.setLocalPlanningFailure("Local computation budget exhausted; yielding to sensor and safety callbacks.");
+    }
     const auto previous_goal_id = goal_reference_traj_id_;
     const bool handoff_ready = planned && (handoff ?
         validateScheduledCandidate(previous, *handoff) : manager.prepareWaypointHandoff(previous));
@@ -2340,7 +2350,7 @@ namespace ego_planner
             const bool more_waypoints = !waypoint_queue_.empty() ||
                 (pending_global_goal_ && pending_global_goal_->via && !pending_global_goal_->reroute);
             const bool fresh_odom = have_odom_ && latest_odom_received_ &&
-                std::chrono::steady_clock::now() - *latest_odom_received_ <= std::chrono::milliseconds(500);
+                freshPlanningOdometry();
             const double arrival_distance = fresh_odom && odom_pos_.allFinite() ?
                 (odom_pos_ - end_pt_).norm() : std::numeric_limits<double>::infinity();
             const double closest_distance = std::min(active_goal_min_distance_, arrival_distance);
@@ -2460,9 +2470,9 @@ namespace ego_planner
   bool EGOReplanFSM::planFromGlobalTraj(const int trial_times /*=1*/) // zx-todo
   {
     beginLocalPlanningCycle();
-    if (!freshPlanningOdometry())
+    if (!freshPlanningOdometry() || planner_manager_->grid_map_->getOdomDepthTimeout())
     {
-      planner_manager_->setLocalPlanningFailure("Waiting for fresh finite odometry before local planning.");
+      planner_manager_->setLocalPlanningFailure("Waiting for fresh finite odometry and valid depth fusion before local planning.");
       return false;
     }
     std::string reason;
@@ -2495,6 +2505,8 @@ namespace ego_planner
           reportLocalGoal(GoalStatus::LOCAL_RETRY, "Velocity recovery active; waiting for measured rest.");
           return false;
         }
+        if (local_cancel_->load() || !px4_offboard_.ready())
+          return false;
         if (velocity_recovery_enabled_)
           reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
               "[RECOVERY] Braking unavailable: " + (command_running ?
@@ -2604,7 +2616,11 @@ namespace ego_planner
       const char *reason = "collision validation failed";
       const auto sensing_failure = sensingFailureReason();
       if (!sensing_failure.empty())
+      {
+        if (map->getOdomDepthTimeout())
+          enable_fail_safe_ = false;
         abortScheduledHandoff(sensing_failure);
+      }
       else if (!planner_manager_->validateHandoffWindow(previous, old_begin, old_end, handoff_validation_budget_ms_, &reason))
         abortScheduledHandoff(std::string("running prefix became unsafe: ") + reason);
       else if (!planner_manager_->validateHandoffWindow(*info, new_begin, info->duration_, handoff_validation_budget_ms_, &reason))
@@ -2792,8 +2808,11 @@ namespace ego_planner
             (handoff.has_value() || have_new_target_ || flag_use_poly_init), flag_randomPolyTraj, true, scale);
     map->setSearchCancellation(nullptr);
     map->setSearchDeadline(std::chrono::steady_clock::time_point::max());
-    if (!plan_and_refine_success && std::chrono::steady_clock::now() >= deadline)
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      plan_and_refine_success = false;
       manager.setLocalPlanningFailure("Local computation budget exhausted; yielding to sensor and safety callbacks.");
+    }
     if (previous && (!plan_and_refine_success || !(handoff ?
         validateScheduledCandidate(*previous, *handoff) : manager.prepareWaypointHandoff(*previous))))
     {

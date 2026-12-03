@@ -1711,6 +1711,15 @@ namespace ego_planner
       return false;
     // The new knot interval changes the boundary-control-point equations.
     // Reconstruct P,V,A before refinement, never after the solver.
+    const double v_limit = pp_.max_vel_ * (1.0 + pp_.feasibility_tolerance_) + 1e-4;
+    const Eigen::Vector3d v0 = start_end_derivative[0] - 0.5 * ts * start_end_derivative[2];
+    const Eigen::Vector3d v1 = start_end_derivative[0] + 0.5 * ts * start_end_derivative[2];
+    if (v0.cwiseAbs().maxCoeff() > v_limit || v1.cwiseAbs().maxCoeff() > v_limit)
+    {
+      local_diagnostics_.push_back("[KINEMATICS] Retiming would make a fixed initial velocity derivative control "
+          "infeasible; larger knot interval cannot repair this boundary. Alternative seed required.");
+      return false;
+    }
     fixBoundary(ctrl_pts, ts, start_position, start_end_derivative[0],
                 start_end_derivative[2], false);
     fixBoundary(ctrl_pts, ts, end_position, start_end_derivative[1],
