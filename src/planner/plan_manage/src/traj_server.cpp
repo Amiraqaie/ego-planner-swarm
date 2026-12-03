@@ -13,6 +13,7 @@
 #include <optional>
 #include "std_msgs/msg/int32.hpp"
 #include "std_msgs/msg/int64.hpp"
+#include "std_msgs/msg/int64_multi_array.hpp"
 #include "ego_planner/px4_offboard.h"
 
 rclcpp::Time time_last_(0, 0, RCL_SYSTEM_TIME);
@@ -46,6 +47,21 @@ struct BufferedHandoff
   double duration;
 };
 std::optional<BufferedHandoff> buffered_handoff;
+int64_t canceled_handoff_id_ = -1;
+rclcpp::Publisher<std_msgs::msg::Int64MultiArray>::SharedPtr handoff_cancel_ack_pub;
+
+void cancelHandoffCallback(std_msgs::msg::Int64::ConstSharedPtr msg)
+{
+  px4_offboard_.poll();
+  const auto id = msg->data;
+  // Tombstone also prevents a late-arriving candidate from being buffered.
+  canceled_handoff_id_ = std::max(canceled_handoff_id_, id);
+  if (buffered_handoff && buffered_handoff->message->traj_id == id)
+    buffered_handoff.reset();
+  std_msgs::msg::Int64MultiArray ack;
+  ack.data = {id, receive_traj_ ? traj_id_ : -1};
+  handoff_cancel_ack_pub->publish(ack);
+}
 
 void acknowledgeHandoff(int64_t id, bool accepted)
 {
@@ -225,6 +241,11 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
 {
 
   px4_offboard_.poll();
+  if (msg->scheduled_handoff && msg->traj_id <= canceled_handoff_id_)
+  {
+    acknowledgeHandoff(msg->traj_id, false);
+    return;
+  }
   if (msg->traj_id < min_valid_traj_id_ || msg->traj_id <= traj_id_ ||
       (buffered_handoff && msg->traj_id <= buffered_handoff->message->traj_id))
   {
@@ -557,6 +578,9 @@ int main(int argc, char **argv)
   rclcpp::init(argc, argv);
   auto node = rclcpp::Node::make_shared("traj_server");
   handoff_ack_pub = node->create_publisher<std_msgs::msg::Int64>("/ego/handoff_ack", 10);
+  handoff_cancel_ack_pub = node->create_publisher<std_msgs::msg::Int64MultiArray>("/ego/handoff_cancel_ack", 10);
+  auto handoff_cancel_sub = node->create_subscription<std_msgs::msg::Int64>(
+      "/ego/handoff_cancel", 10, cancelHandoffCallback);
   handoff_max_lateness_ = node->declare_parameter("traj_server/handoff_max_lateness", 0.05);
   if (!std::isfinite(handoff_max_lateness_) || handoff_max_lateness_ <= 0.0 || handoff_max_lateness_ > 0.5)
   {

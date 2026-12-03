@@ -35,6 +35,7 @@
 #include <future>
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/int64.hpp>
+#include <std_msgs/msg/int64_multi_array.hpp>
 
 using std::vector;
 
@@ -126,6 +127,16 @@ namespace ego_planner
     int handoff_retry_interval_ms_ = 150;
     std::optional<LocalTrajData> scheduled_previous_;
     int64_t scheduled_ack_id_ = 0;
+    bool scheduled_cancel_requested_ = false;
+    std::optional<int64_t> scheduled_cancel_active_id_;
+    std::chrono::steady_clock::time_point scheduled_cancel_deadline_;
+    rclcpp::Publisher<std_msgs::msg::Int64>::SharedPtr handoff_cancel_pub_;
+    rclcpp::Subscription<std_msgs::msg::Int64MultiArray>::SharedPtr handoff_cancel_ack_sub_;
+    std::optional<GlobalTrajData> scheduled_previous_route_;
+    Eigen::Vector3d scheduled_previous_end_, scheduled_previous_target_, scheduled_previous_velocity_;
+    int64_t scheduled_previous_goal_id_ = 0;
+    void clearScheduledState();
+    double handoff_cancel_timeout_ = 0.20;
     rclcpp::Subscription<std_msgs::msg::Int64>::SharedPtr handoff_ack_sub_;
     std::optional<rclcpp::Time> predictHandoff(LocalTrajData &previous);
     bool validateScheduledCandidate(LocalTrajData &previous, const rclcpp::Time &handoff);

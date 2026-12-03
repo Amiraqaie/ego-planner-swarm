@@ -30,6 +30,9 @@ namespace ego_planner
     handoff_lead_time_ = node_->declare_parameter("fsm/handoff_lead_time", 0.30);
     handoff_min_publish_lead_ = node_->declare_parameter("fsm/handoff_min_publish_lead", 0.05);
     handoff_ack_timeout_ = node_->declare_parameter("fsm/handoff_ack_timeout", 0.20);
+    handoff_cancel_timeout_ = node_->declare_parameter("fsm/handoff_cancel_timeout", 0.20);
+    if (!std::isfinite(handoff_cancel_timeout_) || handoff_cancel_timeout_ <= 0.0 || handoff_cancel_timeout_ > 1.0)
+      throw std::invalid_argument("Invalid handoff cancellation timeout");
     handoff_validation_budget_ms_ = node_->declare_parameter("fsm/handoff_validation_budget_ms", 20.0);
     handoff_retime_scale_ = node_->declare_parameter("fsm/handoff_retime_scale", 1.20);
     handoff_max_attempts_ = node_->declare_parameter("fsm/handoff_max_attempts", 5);
@@ -153,6 +156,13 @@ namespace ego_planner
           const auto id = planner_manager_->local_data_.traj_id_;
           if (msg->data == id || msg->data == -id - 1)
             scheduled_ack_id_ = msg->data;
+        });
+    handoff_cancel_pub_ = node_->create_publisher<std_msgs::msg::Int64>("/ego/handoff_cancel", 10);
+    handoff_cancel_ack_sub_ = node_->create_subscription<std_msgs::msg::Int64MultiArray>(
+        "/ego/handoff_cancel_ack", 10, [this](std_msgs::msg::Int64MultiArray::ConstSharedPtr msg) {
+          if (scheduled_previous_ && scheduled_cancel_requested_ && msg->data.size() == 2 &&
+              msg->data[0] == planner_manager_->local_data_.traj_id_)
+            scheduled_cancel_active_id_ = msg->data[1];
         });
     new_goal_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ego/new_goal", 10);
     broadcast_bspline_pub_ = node_->create_publisher<traj_utils::msg::Bspline>("planning/broadcast_bspline_from_planner", 10);
@@ -1330,17 +1340,26 @@ namespace ego_planner
     return manager.validateScheduledHandoff(previous, handoff, handoff_validation_budget_ms_);
   }
 
+  void EGOReplanFSM::clearScheduledState()
+  {
+    scheduled_previous_.reset();
+    scheduled_previous_route_.reset();
+    scheduled_ack_id_ = 0;
+    scheduled_cancel_requested_ = false;
+    scheduled_cancel_active_id_.reset();
+  }
+
   void EGOReplanFSM::abortScheduledHandoff(const std::string &reason)
   {
     reportDiagnostic(active_reported_goal_, GoalStatus::SAFETY_STOP,
                      "[HANDOFF] Scheduled switch aborted: " + reason + "; commanding emergency hold.");
-    scheduled_previous_.reset();
-    scheduled_ack_id_ = 0;
+    clearScheduledState();
     pending_swarm_publish_.reset();
     // A higher-ID immediate stop supersedes both active and buffered splines.
     callEmergencyStop(odom_pos_);
     flag_escape_emergency_ = false;
     changeFSMExecState(EMERGENCY_STOP, "SCHEDULED_HANDOFF_ABORT");
+    reportLocalGoal(GoalStatus::SAFETY_STOP, "Scheduled handoff aborted: " + reason + ". Emergency hold commanded.");
   }
 
   bool EGOReplanFSM::waitScheduledHandoff()
@@ -1353,8 +1372,7 @@ namespace ego_planner
     // predecessor for a newer goal instead of commanding an unnecessary hold.
     if (scheduled_ack_id_ == candidate.traj_id_ && now >= candidate.start_time_)
     {
-      scheduled_previous_.reset();
-      scheduled_ack_id_ = 0;
+      clearScheduledState();
       reportDiagnostic(active_reported_goal_, GoalStatus::TRAJECTORY_READY,
           "[HANDOFF] Trajectory server confirmed activation, ID=" + std::to_string(candidate.traj_id_) + ".");
       reportLocalGoal(GoalStatus::TRAJECTORY_READY, "Scheduled continuous trajectory is active.");
@@ -1365,9 +1383,65 @@ namespace ego_planner
       std::lock_guard<std::mutex> lock(goal_input_mutex_);
       superseded = static_cast<bool>(newest_goal_);
     }
-    if (superseded || local_cancel_->load())
+    if (superseded || scheduled_cancel_requested_)
     {
-      abortScheduledHandoff("newer goal or cancellation invalidated pending switch");
+      // The server serializes cancel and activation. Its reply identifies
+      // which spline really owns the command stream, even if they race.
+      if (!scheduled_cancel_requested_)
+      {
+        scheduled_cancel_requested_ = true;
+        scheduled_cancel_deadline_ = std::chrono::steady_clock::now() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(handoff_cancel_timeout_));
+        std_msgs::msg::Int64 cancel;
+        cancel.data = candidate.traj_id_;
+        handoff_cancel_pub_->publish(cancel);
+        reportDiagnostic(active_reported_goal_, GoalStatus::GLOBAL_READY,
+            "[HANDOFF] New goal supersedes buffered ID=" + std::to_string(cancel.data) +
+            "; cancellation requested; awaiting actual active ID.");
+      }
+      if (scheduled_cancel_active_id_)
+      {
+        const auto active_id = *scheduled_cancel_active_id_;
+        if (active_id == candidate.traj_id_)
+        {
+          clearScheduledState();
+          reportDiagnostic(active_reported_goal_, GoalStatus::TRAJECTORY_READY,
+              "[HANDOFF] Candidate already activated before cancellation; using it as predecessor.");
+          return false;
+        }
+        if (active_id == scheduled_previous_->traj_id_)
+        {
+          const auto canceled_id = candidate.traj_id_;
+          const double begin = std::max(0.0, (now - scheduled_previous_->start_time_).seconds());
+          const char *reason = "predecessor not validated";
+          if (!planner_manager_->validateHandoffWindow(*scheduled_previous_, begin,
+              scheduled_previous_->duration_, handoff_validation_budget_ms_, &reason))
+          {
+            abortScheduledHandoff(std::string("canceled candidate but predecessor unsafe: ") + reason);
+            return true;
+          }
+          candidate = std::move(*scheduled_previous_);
+          if (scheduled_previous_route_)
+            planner_manager_->global_data_ = std::move(*scheduled_previous_route_);
+          end_pt_ = scheduled_previous_end_;
+          local_target_pt_ = scheduled_previous_target_;
+          local_target_vel_ = scheduled_previous_velocity_;
+          goal_reference_traj_id_ = scheduled_previous_goal_id_;
+          pending_swarm_publish_.reset();
+          clearScheduledState();
+          reportDiagnostic(active_reported_goal_, GoalStatus::GLOBAL_READY,
+              "[HANDOFF] Buffered ID=" + std::to_string(canceled_id) +
+              " canceled; predecessor ID=" + std::to_string(active_id) +
+              " retained. No emergency hold required.");
+          // Process the newest primary goal immediately in this FSM tick.
+          return false;
+        }
+        abortScheduledHandoff("cancellation reply contains unexpected active trajectory ID");
+        return true;
+      }
+      if (std::chrono::steady_clock::now() >= scheduled_cancel_deadline_)
+        abortScheduledHandoff("pending cancellation acknowledgment timed out");
       return true;
     }
     if (scheduled_ack_id_ == -candidate.traj_id_ - 1)
@@ -1470,6 +1544,11 @@ namespace ego_planner
     if (handoff_ready && handoff)
     {
       scheduled_previous_ = previous;
+      scheduled_previous_route_ = old_route;
+      scheduled_previous_end_ = old_end;
+      scheduled_previous_target_ = old_target;
+      scheduled_previous_velocity_ = old_velocity;
+      scheduled_previous_goal_id_ = previous_goal_id;
       scheduled_ack_id_ = 0;
     }
     if (handoff_ready && replacing)
@@ -1480,8 +1559,7 @@ namespace ego_planner
     {
       if (handoff_ready && handoff)
         manager.setLocalPlanningFailure("Scheduled publication refused or minimum lead expired.");
-      scheduled_previous_.reset();
-      scheduled_ack_id_ = 0;
+      clearScheduledState();
       reportLocalDiagnostics(request.reported_goal, false, "[LOCAL/HANDOFF] Candidate not activated");
       goal_reference_traj_id_ = previous_goal_id;
       manager.global_data_ = std::move(old_route);
@@ -1906,8 +1984,7 @@ namespace ego_planner
     }
     pending_global_goal_.reset();
     prepared_continuation_.reset();
-    scheduled_previous_.reset();
-    scheduled_ack_id_ = 0;
+    clearScheduledState();
     pending_swarm_publish_.reset();
     planner_manager_->local_data_.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
     if (exec_state_ != INIT)
@@ -2502,6 +2579,12 @@ namespace ego_planner
     if (plan_and_refine_success && handoff && previous)
     {
       scheduled_previous_ = *previous;
+      scheduled_previous_route_ = route;
+      scheduled_previous_route_->last_progress_time_ = progress;
+      scheduled_previous_end_ = end_pt_;
+      scheduled_previous_target_ = old_target;
+      scheduled_previous_velocity_ = old_velocity;
+      scheduled_previous_goal_id_ = goal_reference_traj_id_;
       scheduled_ack_id_ = 0;
     }
     if (plan_and_refine_success && !publishLocalSpline(offboard_generation))
@@ -2512,8 +2595,7 @@ namespace ego_planner
         route.last_progress_time_ = progress;
         local_target_pt_ = old_target;
         local_target_vel_ = old_velocity;
-        scheduled_previous_.reset();
-        scheduled_ack_id_ = 0;
+        clearScheduledState();
         manager.setLocalPlanningFailure("Scheduled publication refused or minimum lead expired.");
       }
       reportLocalDiagnostics(diagnostic_goal, false, "[LOCAL] Publication refused");
@@ -2826,8 +2908,7 @@ namespace ego_planner
   bool EGOReplanFSM::callEmergencyStop(Eigen::Vector3d stop_pos)
   {
 
-    scheduled_previous_.reset();
-    scheduled_ack_id_ = 0;
+    clearScheduledState();
     planner_manager_->EmergencyStop(stop_pos);
 
     auto info = &planner_manager_->local_data_;

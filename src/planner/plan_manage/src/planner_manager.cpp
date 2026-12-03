@@ -1652,7 +1652,8 @@ namespace ego_planner
     local_data_.acceleration_traj_ = local_data_.velocity_traj_.getDerivative();
     local_data_.start_pos_ = local_data_.position_traj_.evaluateDeBoorT(0.0);
     local_data_.duration_ = local_data_.position_traj_.getTimeSum();
-    local_data_.traj_id_ += 1;
+    trajectory_id_high_water_ = std::max<int64_t>(trajectory_id_high_water_, local_data_.traj_id_) + 1;
+    local_data_.traj_id_ = trajectory_id_high_water_;
   }
 
   void EGOPlannerManager::reparamBspline(UniformBspline &bspline, vector<Eigen::Vector3d> &start_end_derivative, double ratio,

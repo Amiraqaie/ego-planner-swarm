@@ -99,6 +99,7 @@ namespace ego_planner
     // Separate storage for the local executor and the single global worker.
     std::vector<std::string> local_diagnostics_, global_diagnostics_;
 
+    int64_t trajectory_id_high_water_ = 0;
     int continous_failures_count_{0};
 
     bool sampleTrackingReference(std::vector<Eigen::Vector3d> &points);
