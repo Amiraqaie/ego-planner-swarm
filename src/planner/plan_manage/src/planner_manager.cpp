@@ -1,6 +1,8 @@
 // #include <fstream>
 #include <ego_planner/planner_manager.h>
 #include <array>
+#include <iomanip>
+#include <sstream>
 #include <thread>
 #include "visualization_msgs/msg/marker.hpp" // zx-todo
 
@@ -8,6 +10,52 @@ namespace ego_planner
 {
   namespace
   {
+  // Use the same derivative-control-point, componentwise limits as
+  // UniformBspline::checkFeasibility. These are conservative bounds,
+  // not measured vehicle speeds or sampled curve extrema.
+  std::string feasibilityDetails(UniformBspline &spline, double max_vel,
+                                 double max_acc, double tolerance)
+  {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(6);
+    const auto q = spline.getControlPoint();
+    const double dt = spline.getInterval();
+    out << "dt=" << dt << " s, duration=" << spline.getTimeSum() << " s";
+    if (q.rows() != 3 || q.cols() < 4 || !q.allFinite() ||
+        !std::isfinite(dt) || dt <= 0.0 ||
+        !std::isfinite(max_vel) || max_vel <= 0.0 ||
+        !std::isfinite(max_acc) || max_acc <= 0.0 || !std::isfinite(tolerance))
+      return out.str() + "; invalid spline/limit data";
+    const auto v = spline.getDerivative().getControlPoint();
+    const auto a = spline.getDerivative().getDerivative().getControlPoint();
+    if (!v.allFinite() || !a.allFinite())
+      return out.str() + "; nonfinite derivative control points";
+    const double v_limit = max_vel * (1.0 + tolerance) + 1e-4;
+    const double a_limit = max_acc * (1.0 + tolerance) + 1e-4;
+    const auto describe = [&](const Eigen::MatrixXd &points, double nominal,
+                              double effective, const char *label, const char *unit) {
+      Eigen::Index axis = 0, index = 0;
+      const double peak = points.cwiseAbs().maxCoeff(&axis, &index);
+      const Eigen::Vector3d peaks = points.cwiseAbs().rowwise().maxCoeff();
+      out << "; " << label << " |component| peaks XYZ=("
+          << peaks.x() << ", " << peaks.y() << ", " << peaks.z() << ") " << unit
+          << ", nominal limit=" << nominal << ", effective limit=" << effective
+          << ", worst=" << points(axis, index) << " at " << "XYZ"[axis]
+          << " derivative CP[" << index << "]";
+      if (peak > effective)
+        out << " VIOLATION (+" << peak - effective << " " << unit << ")";
+      else
+        out << " PASS";
+    };
+    describe(v, max_vel, v_limit, "velocity", "m/s");
+    describe(a, max_acc, a_limit, "acceleration", "m/s^2");
+    const double vp = v.cwiseAbs().maxCoeff(), ap = a.cwiseAbs().maxCoeff();
+    const double required_scale = std::max({1.0, vp / max_vel, std::sqrt(ap / max_acc)});
+    out << "; nominal uniform-retiming estimate=" << required_scale
+        << "; componentwise feasibility=" << (vp <= v_limit && ap <= a_limit ? "PASS" : "FAIL");
+    return out.str();
+  }
+
   std::optional<double> closestWaypointTime(UniformBspline &spline, const Eigen::Vector3d &point)
   {
     const double duration = spline.getTimeSum();
@@ -500,6 +548,8 @@ namespace ego_planner
         if (!pos.checkFeasibility(ratio, false))
         {
           note("Velocity/acceleration feasibility check failed; retiming ratio=" + std::to_string(ratio) + " and refining.");
+          note("[KINEMATICS] Local before refinement: " +
+               feasibilityDetails(pos, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
           cout << "Need to reallocate time." << endl;
 
           Eigen::MatrixXd optimal_control_points;
@@ -508,6 +558,9 @@ namespace ego_planner
           {
             note("Time reallocation and refinement succeeded.");
             pos = UniformBspline(optimal_control_points, 3, ts);
+            // Diagnostic only: do not change the existing refinement acceptance.
+            note("[KINEMATICS] Local after refinement: " +
+                 feasibilityDetails(pos, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
           }
         }
 
@@ -730,8 +783,19 @@ namespace ego_planner
     const auto handoff = rclcpp::Clock().now();
     Eigen::Vector3d position, velocity, acceleration;
     evaluateLocalCommand(old, handoff, position, velocity, acceleration);
-    if ((position - local_data_.start_pos_).norm() > 0.20)
+    const double drift = (position - local_data_.start_pos_).norm();
+    const auto boundaryDetails = [&] {
+      std::ostringstream out;
+      out << std::fixed << std::setprecision(6)
+          << "[KINEMATICS] Handoff running command: P=(" << position.transpose()
+          << ") m, V=(" << velocity.transpose() << ") m/s, A=("
+          << acceleration.transpose() << ") m/s^2; candidate start drift="
+          << drift << " m (limit=0.20 m)";
+      return out.str();
+    };
+    if (drift > 0.20)
     {
+      local_diagnostics_.push_back(boundaryDetails());
       local_planning_failure_ = "The running spline advanced too far during the handoff solve.";
       return false;
     }
@@ -744,12 +808,26 @@ namespace ego_planner
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
     double ratio;
     const char *reason = "kinematic limit";
-    if (!spline.checkFeasibility(ratio, false) ||
-        !validateGlobalSpline(*grid_map_, spline, 0.0, spline.getTimeSum(), deadline, &reason))
+    const bool feasible = spline.checkFeasibility(ratio, false);
+    const bool validated = feasible &&
+        validateGlobalSpline(*grid_map_, spline, 0.0, spline.getTimeSum(), deadline, &reason);
+    // Format diagnostics after the existing time-bounded safety validation.
+    local_diagnostics_.push_back(boundaryDetails());
+    local_diagnostics_.push_back("[KINEMATICS] Handoff before boundary correction: " +
+        feasibilityDetails(candidate, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+    local_diagnostics_.push_back("[KINEMATICS] Handoff after boundary correction: " +
+        feasibilityDetails(spline, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+    if (!validated)
     {
+      if (!feasible)
+        local_diagnostics_.push_back("[KINEMATICS] Handoff rejected by velocity/acceleration check; checker retiming ratio=" +
+                                     std::to_string(ratio) + "; collision validation not reached.");
+      else
+        local_diagnostics_.push_back(std::string("[HANDOFF] Kinematics passed; collision validation failed: ") + reason);
       local_planning_failure_ = std::string("Handoff spline failed validation: ") + reason;
       return false;
     }
+    local_diagnostics_.push_back("[HANDOFF] Corrected spline passed kinematic and collision validation.");
     // Intermediate waypoint proximity is a mission observation, not a local
     // spline acceptance constraint. Keep the existing safety checks above.
     // Keep the ID allocated by reboundReplan and retain the sampled time origin.
@@ -935,6 +1013,10 @@ namespace ego_planner
     const int max_retimes = 1 + (adaptive ? global_spline_retime_retries_ : 0);
     while (!spline.checkFeasibility(ratio, false))
     {
+      global_diagnostics_.push_back("[KINEMATICS] Global candidate retiming " +
+          std::to_string(retimes) + "/" + std::to_string(max_retimes) +
+          " (checker ratio=" + std::to_string(ratio) + "): " +
+          feasibilityDetails(spline, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
       if (Clock::now() >= deadline)
         return reject("budget expired while retiming the global spline");
       if (!std::isfinite(ratio) || ratio <= 1.0)
@@ -956,6 +1038,9 @@ namespace ego_planner
                   ++retimes, max_retimes, scale, spline.getTimeSum());
     }
 
+    if (retimes > 0)
+      global_diagnostics_.push_back("[KINEMATICS] Global after retiming: " +
+          feasibilityDetails(spline, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
     const char *reason = nullptr;
     if (!validateGlobalSpline(map, spline, 0.0, spline.getTimeSum(), deadline, &reason))
       return reject(reason);
@@ -1031,6 +1116,8 @@ namespace ego_planner
     double ratio;
     if (!spline.checkFeasibility(ratio, false))
     {
+      global_diagnostics_.push_back("[KINEMATICS] Conservative global candidate: " +
+          feasibilityDetails(spline, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
       failure = "conservative global spline exceeded a dynamic limit";
       return false;
     }
