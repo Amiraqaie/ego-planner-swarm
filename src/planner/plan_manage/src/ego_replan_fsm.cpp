@@ -32,6 +32,11 @@ namespace ego_planner
     handoff_ack_timeout_ = node_->declare_parameter("fsm/handoff_ack_timeout", 0.20);
     handoff_cancel_timeout_ = node_->declare_parameter("fsm/handoff_cancel_timeout", 0.20);
     local_planning_budget_ms_ = node_->declare_parameter("fsm/local_planning_budget_ms", 120.0);
+    velocity_recovery_enabled_ = node_->declare_parameter("fsm/velocity_recovery_enabled", false);
+    velocity_recovery_max_duration_ = node_->declare_parameter("fsm/velocity_recovery_max_duration", 1.0);
+    if (!std::isfinite(velocity_recovery_max_duration_) || velocity_recovery_max_duration_ < 0.6 ||
+        velocity_recovery_max_duration_ > 2.0)
+      throw std::invalid_argument("Invalid maximum velocity recovery duration");
     odom_timeout_s_ = node_->declare_parameter("fsm/odom_timeout", 0.50);
     if (!std::isfinite(odom_timeout_s_) || odom_timeout_s_ <= 0.0 || odom_timeout_s_ > 2.0)
       throw std::invalid_argument("Invalid odometry timeout");
@@ -1355,6 +1360,8 @@ namespace ego_planner
   {
     scheduled_previous_.reset();
     scheduled_previous_route_.reset();
+    scheduled_previous_reported_goal_.reset();
+    scheduled_previous_via_goal_.reset();
     scheduled_ack_id_ = 0;
     scheduled_cancel_requested_ = false;
     scheduled_cancel_active_id_.reset();
@@ -1439,6 +1446,13 @@ namespace ego_planner
           local_target_pt_ = scheduled_previous_target_;
           local_target_vel_ = scheduled_previous_velocity_;
           goal_reference_traj_id_ = scheduled_previous_goal_id_;
+          if (active_reported_goal_ != scheduled_previous_reported_goal_)
+            reportGoal(active_reported_goal_, GoalStatus::CANCELED,
+                "Scheduled trajectory canceled before activation by newer goal.");
+          active_reported_goal_ = scheduled_previous_reported_goal_;
+          waypoint_being_passed_ = scheduled_previous_via_goal_;
+          exact_global_goal_ = scheduled_previous_exact_;
+          joined_waypoint_route_ = scheduled_previous_joined_;
           pending_swarm_publish_.reset();
           clearScheduledState();
           reportDiagnostic(active_reported_goal_, GoalStatus::GLOBAL_READY,
@@ -1572,6 +1586,10 @@ namespace ego_planner
       scheduled_previous_target_ = old_target;
       scheduled_previous_velocity_ = old_velocity;
       scheduled_previous_goal_id_ = previous_goal_id;
+      scheduled_previous_reported_goal_ = active_reported_goal_;
+      scheduled_previous_via_goal_ = waypoint_being_passed_;
+      scheduled_previous_exact_ = exact_global_goal_;
+      scheduled_previous_joined_ = joined_waypoint_route_;
       scheduled_ack_id_ = 0;
     }
     if (handoff_ready && replacing)
@@ -2029,7 +2047,8 @@ namespace ego_planner
   {
 
     if (new_state == EMERGENCY_STOP && exec_state_ != EMERGENCY_STOP &&
-        pos_call != "VELOCITY_RECOVERY_HOLD" && pos_call != "SCHEDULED_HANDOFF_ABORT" &&
+        pos_call != "VELOCITY_RECOVERY" && pos_call != "VELOCITY_RECOVERY_HOLD" &&
+        pos_call != "SCHEDULED_HANDOFF_ABORT" &&
         pos_call != "SENSOR_TIMEOUT" && pos_call != "PREDICTED_COLLISION")
       reportLocalGoal(GoalStatus::SAFETY_STOP, pos_call == "INVALID_TRAJECTORY" ?
           "Emergency stop triggered by an invalid local trajectory." :
@@ -2087,6 +2106,7 @@ namespace ego_planner
     pending_global_goal_.reset();
     prepared_continuation_.reset();
     clearScheduledState();
+    velocity_recovery_active_ = false;
     pending_swarm_publish_.reset();
     planner_manager_->local_data_.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
     if (exec_state_ != INIT)
@@ -2099,6 +2119,7 @@ namespace ego_planner
     px4_offboard_.poll();
     drainOdometry();
     refreshPreviewContext();
+    drainOdometry();
     if (waitScheduledHandoff())
     {
       exec_timer_->reset();
@@ -2392,9 +2413,18 @@ namespace ego_planner
       }
       else
       {
-        if (enable_fail_safe_ && freshPlanningOdometry() &&
+        const auto &local = planner_manager_->local_data_;
+        const bool recovery_done = !velocity_recovery_active_ ||
+            (rclcpp::Clock().now() - local.start_time_).seconds() >= local.duration_;
+        if (enable_fail_safe_ && recovery_done && freshPlanningOdometry() &&
             !planner_manager_->grid_map_->getOdomDepthTimeout() && odom_vel_.norm() < 0.1)
+        {
+          if (velocity_recovery_active_)
+            reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
+                "[RECOVERY] Braking complete; fresh odometry confirms rest. Restarting normal local planning.");
+          velocity_recovery_active_ = false;
           changeFSMExecState(have_target_ ? GEN_NEW_TRAJ : WAIT_TARGET, "FSM");
+        }
       }
 
       flag_escape_emergency_ = false;
@@ -2443,6 +2473,33 @@ namespace ego_planner
           "[KINEMATICS] " + reason + " No normal optimization attempted.");
       if (px4_offboard_.ready() && !planner_manager_->grid_map_->getOdomDepthTimeout())
       {
+        auto &manager = *planner_manager_;
+        const auto generation = px4_offboard_.generation();
+        const auto &running = manager.local_data_;
+        const bool command_running = running.start_time_.nanoseconds() != 0 &&
+            (rclcpp::Clock().now() - running.start_time_).seconds() < running.duration_;
+        // Standalone recovery only. Do not splice a measured-state brake
+        // into a running reference as if it were a continuous handoff.
+        if (velocity_recovery_enabled_ && !command_running &&
+            manager.planVelocityRecovery(odom_pos_, odom_vel_, velocity_recovery_max_duration_,
+                                         handoff_validation_budget_ms_) &&
+            publishLocalSpline(generation))
+        {
+          velocity_recovery_active_ = true;
+          flag_escape_emergency_ = false;
+          changeFSMExecState(EMERGENCY_STOP, "VELOCITY_RECOVERY");
+          reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
+              "[RECOVERY] Validated monotone braking spline published; initial measured overspeed only; "
+              "acceleration bounded; nominal mission limits unchanged. Duration=" +
+              std::to_string(manager.local_data_.duration_) + " s.");
+          reportLocalGoal(GoalStatus::LOCAL_RETRY, "Velocity recovery active; waiting for measured rest.");
+          return false;
+        }
+        if (velocity_recovery_enabled_)
+          reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
+              "[RECOVERY] Braking unavailable: " + (command_running ?
+              std::string("a command is still running; measured-state splice refused") :
+              manager.localPlanningFailure()) + "; using existing hold.");
         callEmergencyStop(odom_pos_);
         flag_escape_emergency_ = false;
         changeFSMExecState(EMERGENCY_STOP, "VELOCITY_RECOVERY_HOLD");
@@ -2541,7 +2598,8 @@ namespace ego_planner
       auto &previous = *scheduled_previous_;
       const auto now = rclcpp::Clock().now();
       const double old_begin = std::max(0.0, (now - previous.start_time_).seconds());
-      const double old_end = (info->start_time_ - previous.start_time_).seconds();
+      const double old_end = scheduled_cancel_requested_ ? previous.duration_ :
+          (info->start_time_ - previous.start_time_).seconds();
       const double new_begin = std::max(0.0, (now - info->start_time_).seconds());
       const char *reason = "collision validation failed";
       const auto sensing_failure = sensingFailureReason();
@@ -2557,6 +2615,23 @@ namespace ego_planner
         exec_state_ == WAIT_TARGET || info->start_time_.seconds() < 1e-5)
       return;
 
+    if (velocity_recovery_active_)
+    {
+      const auto failure = sensingFailureReason();
+      const double elapsed = std::max(0.0, (rclcpp::Clock().now() - info->start_time_).seconds());
+      const char *reason = "recovery collision validation failed";
+      if (!failure.empty() ||
+          !planner_manager_->validateHandoffWindow(*info, elapsed, info->duration_,
+                                                  handoff_validation_budget_ms_, &reason))
+      {
+        if (map->getOdomDepthTimeout())
+          enable_fail_safe_ = false;
+        callEmergencyStop(odom_pos_);
+        reportLocalGoal(GoalStatus::SAFETY_STOP, "Velocity recovery aborted: " +
+            (failure.empty() ? std::string(reason) : failure) + "; hold commanded.");
+      }
+      return;
+    }
     /* ---------- check sensing freshness ---------- */
     const auto sensing_failure = sensingFailureReason();
     if (!sensing_failure.empty())
@@ -2630,8 +2705,8 @@ namespace ego_planner
         }
         else
         {
-          if (!have_target_)
-            return;  // Offboard cancellation already reset the FSM.
+          if (!have_target_ || exec_state_ == EMERGENCY_STOP)
+            return;  // Offboard cancellation or recovery already handled. 
           if (t - t_cur < emergency_time_) // 0.8s of emergency time
           {
             reportDiagnostic(active_reported_goal_, GoalStatus::SAFETY_STOP,
@@ -2639,6 +2714,8 @@ namespace ego_planner
                 planner_manager_->localPlanningFailure());
             RCLCPP_WARN(node_->get_logger(), "Suddenly discovered obstacles. emergency stop! time=%f", t - t_cur);
 
+            callEmergencyStop(odom_pos_);
+            flag_escape_emergency_ = false;
             changeFSMExecState(EMERGENCY_STOP, "PREDICTED_COLLISION");
             reportLocalGoal(GoalStatus::SAFETY_STOP,
                 "Emergency stop: avoidance failed; predicted collision in " +
@@ -2755,6 +2832,10 @@ namespace ego_planner
       scheduled_previous_target_ = old_target;
       scheduled_previous_velocity_ = old_velocity;
       scheduled_previous_goal_id_ = goal_reference_traj_id_;
+      scheduled_previous_reported_goal_ = active_reported_goal_;
+      scheduled_previous_via_goal_ = waypoint_being_passed_;
+      scheduled_previous_exact_ = exact_global_goal_;
+      scheduled_previous_joined_ = joined_waypoint_route_;
       scheduled_ack_id_ = 0;
     }
     if (plan_and_refine_success && !publishLocalSpline(offboard_generation))
@@ -3079,6 +3160,7 @@ namespace ego_planner
   {
 
     clearScheduledState();
+    velocity_recovery_active_ = false;
     planner_manager_->EmergencyStop(stop_pos);
 
     auto info = &planner_manager_->local_data_;

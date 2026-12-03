@@ -135,9 +135,16 @@ namespace ego_planner
     std::optional<GlobalTrajData> scheduled_previous_route_;
     Eigen::Vector3d scheduled_previous_end_, scheduled_previous_target_, scheduled_previous_velocity_;
     int64_t scheduled_previous_goal_id_ = 0;
+    std::optional<geometry_msgs::msg::PoseStamped> scheduled_previous_reported_goal_;
+    std::optional<geometry_msgs::msg::PoseStamped> scheduled_previous_via_goal_;
+    bool scheduled_previous_exact_ = false;
+    bool scheduled_previous_joined_ = false;
     void clearScheduledState();
     double handoff_cancel_timeout_ = 0.20;
     double local_planning_budget_ms_ = 120.0;
+    bool velocity_recovery_enabled_ = false;
+    bool velocity_recovery_active_ = false;
+    double velocity_recovery_max_duration_ = 1.0;
     std::chrono::steady_clock::time_point local_cycle_deadline_;
     void beginLocalPlanningCycle();
     bool freshPlanningOdometry() const;

@@ -36,6 +36,8 @@ namespace ego_planner
     bool canReuseLocalTrajectory(double elapsed) const;
     bool initialStateFeasible(const Eigen::Vector3d &velocity, const Eigen::Vector3d &acceleration,
                               std::string &reason) const;
+    bool planVelocityRecovery(const Eigen::Vector3d &position, const Eigen::Vector3d &velocity,
+                              double max_duration, double validation_budget_ms);
     bool EmergencyStop(Eigen::Vector3d stop_pos);
     std::optional<GlobalTrajData> buildGlobalReference(
         const GridMap::Ptr &map, SwarmTrajData swarm,

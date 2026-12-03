@@ -734,6 +734,53 @@ namespace ego_planner
     return true;
   }
 
+  bool EGOPlannerManager::planVelocityRecovery(const Eigen::Vector3d &position,
+      const Eigen::Vector3d &velocity, double max_duration, double validation_budget_ms)
+  {
+    local_planning_failure_ = "Velocity recovery cannot be initialized safely.";
+    if (!position.allFinite() || !velocity.allFinite() || !std::isfinite(pp_.max_acc_) ||
+        pp_.max_acc_ <= 0.0 || pp_.drone_id > 0)
+      return false;
+    // Do not assume a single-vehicle braking corridor is safe for swarm use.
+    for (const auto &other : swarm_trajs_buf_)
+      if (other.drone_id >= 0 && other.drone_id != pp_.drone_id)
+        return false;
+    const double peak = velocity.cwiseAbs().maxCoeff();
+    const double dt = std::max(0.20, peak / (2.0 * pp_.max_acc_) * 1.05);
+    if (!std::isfinite(dt) || 3.0 * dt > max_duration)
+    {
+      local_planning_failure_ = "Velocity recovery exceeds configured duration bound.";
+      return false;
+    }
+    Eigen::MatrixXd q(3, 6);
+    q.col(0) = position - dt * velocity;
+    q.col(1) = position;
+    q.col(2) = position + dt * velocity;
+    q.col(3) = q.col(2) + 0.5 * dt * velocity;
+    q.col(4) = q.col(3);
+    q.col(5) = q.col(3);
+    UniformBspline spline(q, 3, dt);
+    // Velocity derivative controls are [v,v,v/2,0,0]. Each component
+    // decays monotonically; acceleration is bounded and terminal V/A zero.
+    // This is a separate recovery envelope, not ordinary mission acceptance.
+    const Eigen::MatrixXd acceleration = spline.getDerivative().getDerivative().getControlPoint();
+    if (!acceleration.allFinite() || acceleration.cwiseAbs().maxCoeff() > pp_.max_acc_ ||
+        !q.allFinite())
+      return false;
+    const char *reason = "invalid recovery spline";
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double, std::milli>(validation_budget_ms));
+    if (!validateGlobalSpline(*grid_map_, spline, 0.0, spline.getTimeSum(), deadline, &reason))
+    {
+      local_planning_failure_ = std::string("Velocity recovery path not validated: ") + reason;
+      return false;
+    }
+    updateTrajInfo(spline, rclcpp::Clock().now());
+    local_planning_failure_.clear();
+    return true;
+  }
+
   bool EGOPlannerManager::EmergencyStop(Eigen::Vector3d stop_pos)
   {
     Eigen::MatrixXd control_points(3, 6);
