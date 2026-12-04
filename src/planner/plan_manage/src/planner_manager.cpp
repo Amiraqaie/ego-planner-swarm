@@ -245,6 +245,8 @@ namespace ego_planner
     double ratio;
     std::string decision;
     checkLocalFeasibility(spline, ratio, &decision);
+    if (!std::isfinite(ratio))
+      return decision; // Do not evaluate invalid knots again for logging.
     // Preserve the existing numerical CP diagnostics, but explicitly label
     // them as bounds rather than the final decision in analytic mode.
     auto bounds = feasibilityDetails(spline, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);

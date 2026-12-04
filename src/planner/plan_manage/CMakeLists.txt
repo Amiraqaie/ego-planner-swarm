@@ -48,6 +48,10 @@ if(BUILD_TESTING)
   target_include_directories(px4_offboard_thread_test PRIVATE include)
   ament_target_dependencies(px4_offboard_thread_test rclcpp px4_msgs)
   add_test(NAME px4_offboard_thread COMMAND px4_offboard_thread_test)
+
+  add_executable(local_spline_extrema_test test/test_local_spline_extrema.cpp)
+  target_include_directories(local_spline_extrema_test PRIVATE include)
+  add_test(NAME local_spline_extrema COMMAND local_spline_extrema_test)
 endif()
 
 include_directories(

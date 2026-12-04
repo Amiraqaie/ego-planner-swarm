@@ -1,4 +1,8 @@
 #include "ego_planner/local_spline_extrema.h"
+// Keep assertions active in the package's Release build as well.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cmath>
 #include <limits>
