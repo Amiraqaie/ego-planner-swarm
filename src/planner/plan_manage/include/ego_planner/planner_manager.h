@@ -94,6 +94,8 @@ namespace ego_planner
     int global_spline_retime_retries_ = 2;
     int global_spline_budget_ms_ = 15;
 
+    bool local_progress_cost_enabled_ = true;
+    double local_progress_horizon_ = 2.0, local_progress_weight_ = 1.0, local_progress_fraction_ = 0.6;
     bool local_skip_feasible_refinement_ = true, local_qp_repair_enabled_ = true;
     bool local_adaptive_knot_enabled_ = true, local_preserve_global_timing_ = true;
     bool local_preserve_previous_timing_ = true, local_adaptive_start_enabled_ = true;

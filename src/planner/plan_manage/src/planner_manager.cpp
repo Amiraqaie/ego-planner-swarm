@@ -115,6 +115,14 @@ namespace ego_planner
     global_spline_turn_weight_ = node->declare_parameter("manager/global_spline_turn_weight", 1.0);
     global_spline_retime_retries_ = node->declare_parameter("manager/global_spline_retime_retries", 2);
     global_spline_budget_ms_ = node->declare_parameter("manager/global_spline_budget_ms", 15);
+    local_progress_cost_enabled_ = node->declare_parameter("manager/local_progress_cost_enabled", true);
+    local_progress_horizon_ = node->declare_parameter("manager/local_progress_horizon", 2.0);
+    local_progress_weight_ = node->declare_parameter("manager/local_progress_weight", 1.0);
+    local_progress_fraction_ = node->declare_parameter("manager/local_progress_fraction", 0.6);
+    if (!std::isfinite(local_progress_horizon_) || local_progress_horizon_<=0 || local_progress_horizon_>5 ||
+        !std::isfinite(local_progress_weight_) || local_progress_weight_<0 ||
+        !std::isfinite(local_progress_fraction_) || local_progress_fraction_<0 || local_progress_fraction_>1)
+      throw std::invalid_argument("Invalid local progress cost parameters");
     local_skip_feasible_refinement_ = node->declare_parameter("manager/local_skip_feasible_refinement", true);
     local_qp_repair_enabled_ = node->declare_parameter("manager/local_qp_repair_enabled", true);
     local_adaptive_knot_enabled_ = node->declare_parameter("manager/local_adaptive_knot_enabled", true);
@@ -632,6 +640,18 @@ namespace ego_planner
     start_end_derivatives[2] = start_acc;
     fixBoundary(ctrl_pts, ts, start_pt, start_vel, start_acc, false);
 
+    // Soft short-horizon forward displacement objective; not a minimum speed.
+    Eigen::Vector3d forward=Eigen::Vector3d::Zero();
+    if(global_data_.hasSmoothReference())
+      forward=global_data_.referencePosition(std::min(global_data_.local_reference_end_,
+          global_data_.local_reference_start_+local_progress_horizon_))-start_pt;
+    const double distance=forward.norm();
+    const double progress_target=std::min({distance, (local_target_pt-start_pt).norm(),
+        local_progress_fraction_*pp_.max_vel_*local_progress_horizon_});
+    if(local_progress_cost_enabled_ && distance>1e-5 && std::isfinite(distance) && pp_.drone_id<=0) {
+      bspline_optimizer_->setProgressReference(forward/distance,progress_target,local_progress_horizon_,local_progress_weight_);
+      note("[PROGRESS] Soft forward target="+std::to_string(progress_target)+" m over "+std::to_string(local_progress_horizon_)+" s.");
+    } else bspline_optimizer_->setProgressReference(Eigen::Vector3d::Zero(),0,local_progress_horizon_,0);
     const auto tracking_logger = rclcpp::get_logger("ego_planner.global_tracking");
     const char *tracking_reason = "disabled by configuration";
     vector<Eigen::Vector3d> tracking_reference;

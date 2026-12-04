@@ -1907,6 +1907,26 @@ namespace ego_planner
         smoothness / spans, rebound_collision, clearance, feasibility / spans, terminal);
   }
 
+  double BsplineOptimizer::addProgressCost(const Eigen::MatrixXd &q, Eigen::MatrixXd &gradient) const
+  {
+    if (progress_weight_<=0 || q.cols()<4 || bspline_interval_<=0) return 0.0;
+    const int spans=static_cast<int>(q.cols())-3;
+    const double t=std::min(progress_horizon_/bspline_interval_,static_cast<double>(spans));
+    const int i=std::min(spans-1,static_cast<int>(std::floor(t)));
+    const double u=t-i, u2=u*u, u3=u2*u;
+    const double b[4]={(1-u)*(1-u)*(1-u)/6.,(3*u3-6*u2+4)/6.,
+                       (-3*u3+3*u2+3*u+1)/6.,u3/6.};
+    Eigen::Vector3d delta=-(q.col(0)+4*q.col(1)+q.col(2))/6.;
+    for(int j=0;j<4;++j) delta+=b[j]*q.col(i+j);
+    const double target=progress_target_*std::min(1.0,spans*bspline_interval_/progress_horizon_);
+    const double error=target-delta.dot(progress_direction_);
+    if(error<=0) return 0.0;
+    const Eigen::Vector3d g=-2*progress_weight_*error*progress_direction_;
+    for(int j=0;j<4;++j) gradient.col(i+j)+=b[j]*g;
+    gradient.col(0)-=g/6.; gradient.col(1)-=4*g/6.; gradient.col(2)-=g/6.;
+    return progress_weight_*error*error;
+  }
+
   void BsplineOptimizer::combineCostRebound(const double *x, double *grad, double &f_combine, const int n)
   {
     // cout << "drone_id_=" << drone_id_ << endl;
@@ -1948,6 +1968,7 @@ namespace ego_planner
       calcGlobalTrackingCost(cps_.points, f_tracking, grad_3D);
       f_combine += f_tracking;
     }
+    f_combine += addProgressCost(cps_.points, grad_3D);
     memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
   }
 
@@ -1984,6 +2005,7 @@ namespace ego_planner
       calcGlobalTrackingCost(cps_.points, f_tracking, grad_3D);
       f_combine += f_tracking;
     }
+    f_combine += addProgressCost(cps_.points, grad_3D);
     memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
   }
 

@@ -109,6 +109,10 @@ namespace ego_planner
     void setWaypoints(const vector<Eigen::Vector3d> &waypts,
                       const vector<int> &waypt_idx); // N-2 constraints at most
     void setLocalTargetPt(const Eigen::Vector3d local_target_pt) { local_target_pt_ = local_target_pt; };
+    void setProgressReference(const Eigen::Vector3d &direction, double target, double horizon, double weight)
+    {
+      progress_direction_=direction; progress_target_=target; progress_horizon_=horizon; progress_weight_=weight;
+    }
 
     void optimize();
 
@@ -226,6 +230,9 @@ namespace ego_planner
     void calcDistanceCostRebound(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient, int iter_num, double smoothness_cost);
     void calcMovingObjCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void calcSwarmCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
+    Eigen::Vector3d progress_direction_ = Eigen::Vector3d::Zero();
+    double progress_target_=0.0, progress_horizon_=2.0, progress_weight_=0.0;
+    double addProgressCost(const Eigen::MatrixXd &q, Eigen::MatrixXd &gradient) const;
     bool global_tracking_enabled_ = false;
     double global_tracking_weight_ = 0.0;
     double global_tracking_tolerance_ = 0.0;
