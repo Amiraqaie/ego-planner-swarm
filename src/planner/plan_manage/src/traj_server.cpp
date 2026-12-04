@@ -25,6 +25,7 @@ ego_planner::Px4Offboard px4_offboard_;
 rclcpp::Publisher<quadrotor_msgs::msg::PositionCommand>::SharedPtr pos_cmd_pub;
 rclcpp::Publisher<std_msgs::msg::Int64>::SharedPtr handoff_ack_pub;
 double handoff_max_lateness_ = 0.05;
+bool execution_diagnostics_enabled_=true;
 rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr active_path_pub;
 visualization_msgs::msg::Marker active_path_marker;
 
@@ -414,8 +415,18 @@ void cmdCallback()
 {
   px4_offboard_.poll();
   const auto offboard_generation = px4_offboard_.generation();
-  if ((!receive_traj_ && !scan_hold) || !px4_offboard_.ready())
+  if ((!receive_traj_ && !scan_hold) || !px4_offboard_.ready()) {
+    if(execution_diagnostics_enabled_) {
+      static auto last=SteadyClock::time_point{};
+      const auto now=SteadyClock::now();
+      if(now-last>=std::chrono::seconds(2)) {
+        last=now;
+        RCLCPP_INFO(rclcpp::get_logger("traj_server"),"[EXECUTION] mode=%s; no command published",
+                    px4_offboard_.ready()?"NO_TRAJECTORY":"OFFBOARD_UNAVAILABLE");
+      }
+    }
     return;
+  }
 
   rclcpp::Time time_now = rclcpp::Clock().now();
   if (buffered_handoff &&
@@ -547,6 +558,24 @@ void cmdCallback()
   cmd.yaw_dot = yaw_yawdot.second;
 
   last_yaw_ = cmd.yaw;
+  if(execution_diagnostics_enabled_) {
+    static SteadyClock::time_point last{};
+    static Eigen::Vector3d last_cmd=Eigen::Vector3d::Zero(), last_meas=Eigen::Vector3d::Zero();
+    static bool last_fresh=false;
+    const auto now=SteadyClock::now();
+    if(now-last>=std::chrono::seconds(1)) {
+      const bool fresh=freshOdometry();
+      const bool prior=last!=SteadyClock::time_point{};
+      const char *mode=scan_hold?"SCAN_HOLD":t_cur>=traj_duration_?"ENDPOINT_HOLD":
+          traj_[1].getMaxControlPointNorm()<1e-8?"CONSTANT_SPLINE_HOLD":"ACTIVE_SPLINE";
+      RCLCPP_INFO(rclcpp::get_logger("traj_server"),
+          "[EXECUTION] id=%lld mode=%s elapsed=%.3f remaining=%.3f speed=%.5f measured_speed=%.5f tracking_error=%.4f cmd_displacement=%.4f measured_displacement=%.4f",
+          static_cast<long long>(traj_id_),mode,t_cur,scan_hold?0.:std::max(0.,traj_duration_-t_cur),
+          vel.norm(),fresh?odom_speed:-1.,fresh?(pos-odom_position).norm():-1.,
+          prior?(pos-last_cmd).norm():-1.,prior&&fresh&&last_fresh?(odom_position-last_meas).norm():-1.);
+      last=now;last_cmd=pos;if(fresh) last_meas=odom_position;last_fresh=fresh;
+    }
+  }
 
   if (!px4_offboard_.publishIfCurrent(offboard_generation, true, [&] { pos_cmd_pub->publish(cmd); }))
     px4_offboard_.poll();
@@ -558,6 +587,7 @@ int main(int argc, char **argv)
   auto node = rclcpp::Node::make_shared("traj_server");
   handoff_ack_pub = node->create_publisher<std_msgs::msg::Int64>("/ego/handoff_ack", 10);
   handoff_max_lateness_ = node->declare_parameter("traj_server/handoff_max_lateness", 0.05);
+  execution_diagnostics_enabled_=node->declare_parameter("traj_server/execution_diagnostics_enabled",true);
   if (!std::isfinite(handoff_max_lateness_) || handoff_max_lateness_ <= 0.0 || handoff_max_lateness_ > 0.5)
   {
     RCLCPP_ERROR(node->get_logger(), "Invalid traj_server/handoff_max_lateness");

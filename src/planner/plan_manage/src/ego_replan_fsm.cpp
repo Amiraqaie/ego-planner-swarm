@@ -28,6 +28,26 @@ namespace ego_planner
     node_->declare_parameter("fsm/fail_safe", true);
     scheduled_handoff_enabled_ = node_->declare_parameter("fsm/scheduled_handoff_enabled", false);
     handoff_lead_time_ = node_->declare_parameter("fsm/handoff_lead_time", 0.30);
+    adaptive_handoff_lead_enabled_=node_->declare_parameter("fsm/adaptive_handoff_lead_enabled", true);
+    handoff_max_lead_=node_->declare_parameter("fsm/handoff_max_lead", 1.0);
+    handoff_lead_margin_=node_->declare_parameter("fsm/handoff_lead_margin", 0.10);
+    retain_safe_trajectory_=node_->declare_parameter("fsm/retain_safe_trajectory", true);
+    progress_candidate_check_enabled_=node_->declare_parameter("fsm/progress_candidate_check_enabled", true);
+    progress_watchdog_enabled_=node_->declare_parameter("fsm/progress_watchdog_enabled", true);
+    progress_diagnostics_enabled_=node_->declare_parameter("fsm/progress_diagnostics_enabled", true);
+    replan_progress_horizon_=node_->declare_parameter("fsm/replan_progress_horizon", 2.0);
+    replan_min_progress_ratio_=node_->declare_parameter("fsm/replan_min_progress_ratio", 0.8);
+    progress_watchdog_window_=node_->declare_parameter("fsm/progress_watchdog_window", 3.0);
+    progress_watchdog_min_distance_=node_->declare_parameter("fsm/progress_watchdog_min_distance", 0.06);
+    progress_tracking_error_limit_=node_->declare_parameter("fsm/progress_tracking_error_limit", 0.35);
+    if(!std::isfinite(handoff_max_lead_) || handoff_max_lead_<=0 || handoff_max_lead_>2 ||
+       !std::isfinite(handoff_lead_margin_) || handoff_lead_margin_<0 || handoff_lead_margin_>1 ||
+       !std::isfinite(replan_progress_horizon_) || replan_progress_horizon_<=0 || replan_progress_horizon_>5 ||
+       !std::isfinite(replan_min_progress_ratio_) || replan_min_progress_ratio_<0 || replan_min_progress_ratio_>1 ||
+       !std::isfinite(progress_watchdog_window_) || progress_watchdog_window_<1 ||
+       !std::isfinite(progress_watchdog_min_distance_) || progress_watchdog_min_distance_<0 ||
+       !std::isfinite(progress_tracking_error_limit_) || progress_tracking_error_limit_<=0)
+      throw std::invalid_argument("Invalid progress or adaptive handoff parameters");
     handoff_min_publish_lead_ = node_->declare_parameter("fsm/handoff_min_publish_lead", 0.05);
     handoff_ack_timeout_ = node_->declare_parameter("fsm/handoff_ack_timeout", 0.20);
     handoff_validation_budget_ms_ = node_->declare_parameter("fsm/handoff_validation_budget_ms", 20.0);
@@ -1281,6 +1301,19 @@ namespace ego_planner
     visualization_->displayGlobalPathList(global_path, 0.1, 0);
   }
 
+  double EGOReplanFSM::effectiveHandoffLead() const
+  {
+    if(!adaptive_handoff_lead_enabled_) return handoff_lead_time_;
+    return std::clamp(observed_solve_time_+handoff_lead_margin_+handoff_min_publish_lead_,
+                      handoff_lead_time_,std::max(handoff_lead_time_,handoff_max_lead_));
+  }
+
+  void EGOReplanFSM::recordHandoffLatency(std::chrono::steady_clock::time_point started)
+  {
+    const double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+    observed_solve_time_=std::max(elapsed,0.95*observed_solve_time_);
+  }
+
   std::optional<rclcpp::Time> EGOReplanFSM::predictHandoff(LocalTrajData &previous)
   {
     auto &manager = *planner_manager_;
@@ -1288,7 +1321,7 @@ namespace ego_planner
     // Normalize the predecessor start exactly as the trajectory server does
     // after entry into Offboard.
     previous.start_time_ = px4_offboard_.executionStart(previous.start_time_);
-    const auto handoff = now + rclcpp::Duration::from_seconds(handoff_lead_time_);
+    const auto handoff = now + rclcpp::Duration::from_seconds(effectiveHandoffLead());
     const double elapsed = (now - previous.start_time_).seconds();
     const double switch_elapsed = (handoff - previous.start_time_).seconds();
     if (!px4_offboard_.ready() || manager.grid_map_->getOdomDepthTimeout() ||
@@ -1455,18 +1488,20 @@ namespace ego_planner
     {
       std::ostringstream detail;
       detail << "[HANDOFF] Solve attempt " << handoff_attempts_ + 1 << "/" << handoff_max_attempts_
-             << "; lead=" << handoff_lead_time_ << " s; knot scale=" << scale
+             << "; lead=" << effectiveHandoffLead() << " s; knot scale=" << scale
              << "; predecessor=" << previous.traj_id_
              << "; predicted P=(" << start_pt_.transpose() << "), V=("
              << start_vel_.transpose() << "), A=(" << start_acc_.transpose() << ").";
       reportDiagnostic(request.reported_goal, GoalStatus::GLOBAL_READY, detail.str());
     }
+    const auto solve_started=std::chrono::steady_clock::now();
     const bool planned = manager.reboundReplan(start_pt_, start_vel_, start_acc_,
-        local_target_pt_, local_target_vel_, true, false, true, scale);
+        local_target_pt_, local_target_vel_, true, false, true, scale, true);
     manager.grid_map_->setSearchCancellation(nullptr);
     const auto previous_goal_id = goal_reference_traj_id_;
     const bool handoff_ready = planned && (handoff ?
         validateScheduledCandidate(previous, *handoff) : manager.prepareWaypointHandoff(previous));
+    if(handoff) recordHandoffLatency(solve_started);
     if (handoff_ready && handoff)
     {
       scheduled_previous_ = previous;
@@ -1849,6 +1884,15 @@ namespace ego_planner
 
   void EGOReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call)
   {
+    if(new_state==REPLAN_TRAJ) {
+      if(pos_call=="PERIODIC" || pos_call=="PROGRESS_WATCHDOG") {
+        optional_replan_=true;
+        watchdog_replan_=pos_call=="PROGRESS_WATCHDOG";
+      } else if(pos_call!="FSM") {optional_replan_=false;watchdog_replan_=false;}
+    } else {optional_replan_=false;watchdog_replan_=false;}
+    if(new_state==WAIT_TARGET || new_state==EMERGENCY_STOP || new_state==GEN_NEW_TRAJ) {
+      progress_window_start_={};last_periodic_check_={};
+    }
 
     if (new_state == EMERGENCY_STOP && exec_state_ != EMERGENCY_STOP)
       reportLocalGoal(GoalStatus::SAFETY_STOP, pos_call == "INVALID_TRAJECTORY" ?
@@ -1912,6 +1956,108 @@ namespace ego_planner
     planner_manager_->local_data_.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
     if (exec_state_ != INIT)
       changeFSMExecState(WAIT_TARGET, "OFFBOARD_LOST");
+  }
+
+  double EGOReplanFSM::referenceProgress(const Eigen::Vector3d &from,const Eigen::Vector3d &to)
+  {
+    auto &route=planner_manager_->global_data_;
+    if(!route.hasSmoothReference() || !from.allFinite() || !to.allFinite()) return 0;
+    const double begin=std::max(0.0,route.local_reference_start_-replan_progress_horizon_*2);
+    const double end=std::min(route.global_duration_,route.local_reference_end_+replan_progress_horizon_);
+    if(!std::isfinite(begin) || !std::isfinite(end) || end<=begin) return 0;
+    // Ordered polyline approximation, restricted to current local reference neighborhood.
+    const int n=static_cast<int>(std::clamp(std::ceil((end-begin)/0.1),1.,512.));
+    double arc=0,best0=std::numeric_limits<double>::infinity(),best1=best0,s0=0,s1=0;
+    Eigen::Vector3d p=route.referencePosition(begin);
+    for(int i=1;i<=n;++i) {
+      const Eigen::Vector3d q=route.referencePosition(begin+(end-begin)*i/n), d=q-p;
+      const double len=d.norm();
+      if(len>1e-8 && std::isfinite(len)) {
+        const double a=std::clamp((from-p).dot(d)/(len*len),0.,1.);
+        const double b=std::clamp((to-p).dot(d)/(len*len),0.,1.);
+        const double e0=(from-p-a*d).squaredNorm(), e1=(to-p-b*d).squaredNorm();
+        if(e0<best0) {best0=e0;s0=arc+a*len;}
+        if(e1<best1) {best1=e1;s1=arc+b*len;}
+        arc+=len;
+      }
+      p=q;
+    }
+    return s1-s0;
+  }
+
+  bool EGOReplanFSM::safeToRetain(LocalTrajData &old,double elapsed)
+  {
+    auto &manager=*planner_manager_;
+    if(!have_target_ || have_new_target_ || pending_global_goal_ || prepared_continuation_ ||
+        local_cancel_->load() || !px4_offboard_.ready() || manager.pp_.drone_id>0 ||
+        !manager.grid_map_->useFreeSpaceOnly() || manager.grid_map_->getOdomDepthTimeout() ||
+        !latest_odom_received_ || std::chrono::steady_clock::now()-*latest_odom_received_>std::chrono::milliseconds(500) ||
+        elapsed<0 || old.duration_-elapsed<std::max(replan_progress_horizon_,effectiveHandoffLead()+0.5))
+      return false;
+    for(const auto &other:manager.swarm_trajs_buf_)
+      if(other.drone_id>=0 && other.drone_id!=manager.pp_.drone_id) return false;
+    const char *reason="validation failure";
+    return manager.validateHandoffWindow(old,elapsed,old.duration_,handoff_validation_budget_ms_,&reason);
+  }
+
+  void EGOReplanFSM::monitorProgress(const Eigen::Vector3d &command)
+  {
+    if(!progress_watchdog_enabled_ && !progress_diagnostics_enabled_) return;
+    if(!have_target_ || !latest_odom_received_ ||
+       std::chrono::steady_clock::now()-*latest_odom_received_>std::chrono::milliseconds(500)) {
+      progress_window_start_={};return;
+    }
+    const auto now=std::chrono::steady_clock::now();
+    if(progress_window_start_==std::chrono::steady_clock::time_point{} || progress_goal_id_!=goal_reference_traj_id_) {
+      progress_window_start_=now;progress_goal_id_=goal_reference_traj_id_;
+      progress_cmd_start_=command;progress_odom_start_=odom_pos_;return;
+    }
+    if(std::chrono::duration<double>(now-progress_window_start_).count()<progress_watchdog_window_) return;
+    const double cmd=referenceProgress(progress_cmd_start_,command);
+    const double measured=referenceProgress(progress_odom_start_,odom_pos_);
+    const double error=(command-odom_pos_).norm(), remaining=(end_pt_-odom_pos_).norm();
+    if(progress_diagnostics_enabled_) reportDiagnostic(active_reported_goal_,GoalStatus::TRAJECTORY_READY,
+        "[PROGRESS] window="+std::to_string(progress_watchdog_window_)+" s; commanded="+std::to_string(cmd)+
+        " m; measured="+std::to_string(measured)+" m; tracking error="+std::to_string(error)+
+        " m; goal distance="+std::to_string(remaining)+" m");
+    progress_window_start_=now;progress_cmd_start_=command;progress_odom_start_=odom_pos_;
+    if(progress_watchdog_enabled_ && remaining>std::max(no_replan_thresh_,waypoint_passage_tolerance_) &&
+       error<progress_tracking_error_limit_ && cmd<progress_watchdog_min_distance_ &&
+       measured<progress_watchdog_min_distance_ && !pending_global_goal_ && !prepared_continuation_ &&
+       !have_new_target_ && !planner_manager_->grid_map_->getOdomDepthTimeout()) {
+      reportDiagnostic(active_reported_goal_,GoalStatus::LOCAL_RETRY,
+          "[PROGRESS] Slow command and measured progress; request fresh polynomial/global seed.");
+      changeFSMExecState(REPLAN_TRAJ,"PROGRESS_WATCHDOG");
+    }
+  }
+
+  bool EGOReplanFSM::periodicReplanNeeded(LocalTrajData &old,double elapsed)
+  {
+    const auto now=std::chrono::steady_clock::now();
+    // Never delay an essential extension near the end of the current segment.
+    if(old.duration_-elapsed<=std::max(replan_progress_horizon_,effectiveHandoffLead()+0.5)) return true;
+    if(last_periodic_check_!=std::chrono::steady_clock::time_point{} &&
+       std::chrono::duration<double>(now-last_periodic_check_).count()<replan_thresh_) return false;
+    last_periodic_check_=now;
+    if(!retain_safe_trajectory_ || !safeToRetain(old,elapsed)) return true;
+    const double end=std::min(old.duration_,elapsed+replan_progress_horizon_);
+    const double progress=referenceProgress(old.position_traj_.evaluateDeBoorT(elapsed),
+                                            old.position_traj_.evaluateDeBoorT(end));
+    if(progress<progress_watchdog_min_distance_) return true;
+    if(progress_diagnostics_enabled_) reportDiagnostic(active_reported_goal_,GoalStatus::TRAJECTORY_READY,
+        "[REPLAN] KEEP_ACTIVE safe remaining spline; predicted progress="+std::to_string(progress)+" m");
+    return false;
+  }
+
+  bool EGOReplanFSM::retainAfterFailedOptionalReplan()
+  {
+    auto &old=planner_manager_->local_data_;
+    const double elapsed=(rclcpp::Clock().now()-old.start_time_).seconds();
+    if(!optional_replan_ || !retain_safe_trajectory_ || !safeToRetain(old,elapsed)) return false;
+    reportDiagnostic(active_reported_goal_,GoalStatus::TRAJECTORY_READY,
+        "[REPLAN] KEEP_ACTIVE after optional replan failed; old spline remains validated.");
+    changeFSMExecState(EXEC_TRAJ,"KEEP_ACTIVE");
+    return true;
   }
 
   void EGOReplanFSM::execFSMCallback()
@@ -2050,6 +2196,7 @@ namespace ego_planner
       }
       else if (have_target_)
       {
+        if(retainAfterFailedOptionalReplan()) break;
         reportLocalGoal(GoalStatus::LOCAL_RETRY, planner_manager_->localPlanningFailure());
         static rclcpp::Time last_route_time(0, 0, RCL_SYSTEM_TIME);
         const rclcpp::Time now_t = rclcpp::Clock().now();
@@ -2110,6 +2257,8 @@ namespace ego_planner
       t_cur = std::min(info->duration_, t_cur);
 
       Eigen::Vector3d pos = info->position_traj_.evaluateDeBoorT(t_cur);
+      monitorProgress(pos);
+      if(exec_state_!=EXEC_TRAJ) break;
 
       /* && (end_pt_ - pos).norm() < 0.5 */
       if (!pending_global_goal_ && (target_type_ == TARGET_TYPE::PRESET_TARGET) &&
@@ -2190,14 +2339,15 @@ namespace ego_planner
           changeFSMExecState(WAIT_TARGET, "FSM");
           goto force_return;
         }
-        else if ((end_pt_ - pos).norm() > no_replan_thresh_ && t_cur > replan_thresh_)
+        else if ((end_pt_ - pos).norm() > no_replan_thresh_ && t_cur > replan_thresh_ &&
+                 periodicReplanNeeded(*info,t_cur))
         {
-          changeFSMExecState(REPLAN_TRAJ, "FSM");
+          changeFSMExecState(REPLAN_TRAJ, "PERIODIC");
         }
       }
-      else if (t_cur > replan_thresh_)
+      else if (t_cur > replan_thresh_ && periodicReplanNeeded(*info,t_cur))
       {
-        changeFSMExecState(REPLAN_TRAJ, "FSM");
+        changeFSMExecState(REPLAN_TRAJ, "PERIODIC");
       }
 
       break;
@@ -2277,7 +2427,7 @@ namespace ego_planner
     start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
     start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
 
-    bool success = callReboundReplan(false, false);
+    bool success = callReboundReplan(watchdog_replan_, false);
 
     if (!success)
     {
@@ -2394,6 +2544,7 @@ namespace ego_planner
             " s at (" + std::to_string(position.x()) + ", " + std::to_string(position.y()) +
             ", " + std::to_string(position.z()) + "); attempting local avoidance.");
 
+        optional_replan_=false; watchdog_replan_=false;
         if (planFromCurrentTraj()) // Make a chance
         {
           changeFSMExecState(EXEC_TRAJ, "SAFETY");
@@ -2438,9 +2589,7 @@ namespace ego_planner
     auto &local = manager.local_data_;
     std::optional<LocalTrajData> previous;
     Eigen::Vector3d old_target, old_velocity;
-    if ((scheduled_handoff_enabled_ || joined_waypoint_route_ || (pending_global_goal_ &&
-        (pending_global_goal_->via || pending_global_goal_->continuous_replacement))) &&
-        px4_offboard_.ready() && (exec_state_ == REPLAN_TRAJ || exec_state_ == EXEC_TRAJ) &&
+    if (px4_offboard_.ready() && (exec_state_ == REPLAN_TRAJ || exec_state_ == EXEC_TRAJ) &&
         local.start_time_.nanoseconds() != 0 &&
         (rclcpp::Clock().now() - local.start_time_).seconds() < local.duration_)
     {
@@ -2449,6 +2598,15 @@ namespace ego_planner
       old_velocity = local_target_vel_;
     }
     const double progress = route.last_progress_time_;
+    const double previous_ref_start=route.local_reference_start_, previous_ref_end=route.local_reference_end_;
+    const auto previous_mapping=route.local_knot_reference_times_;
+    const auto restore=[&] {
+      if(previous) local=*previous;
+      route.last_progress_time_=progress;
+      route.local_reference_start_=previous_ref_start;route.local_reference_end_=previous_ref_end;
+      route.local_knot_reference_times_=previous_mapping;
+      local_target_pt_=old_target;local_target_vel_=old_velocity;
+    };
     manager.resetLocalDiagnostics();
     std::optional<rclcpp::Time> handoff;
     if (scheduled_handoff_enabled_ && previous)
@@ -2466,32 +2624,49 @@ namespace ego_planner
     auto map = planner_manager_->grid_map_;
     map->setSearchCancellation(local_cancel_);
     const double scale = handoff && flag_randomPolyTraj ? handoff_retime_scale_ : 1.0;
+    const auto solve_started=std::chrono::steady_clock::now();
     bool plan_and_refine_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_,
-            (handoff.has_value() || have_new_target_ || flag_use_poly_init), flag_randomPolyTraj, true, scale);
+            (handoff.has_value() || have_new_target_ || flag_use_poly_init), flag_randomPolyTraj, true, scale, previous.has_value());
     map->setSearchCancellation(nullptr);
     if (previous && (!plan_and_refine_success || !(handoff ?
         validateScheduledCandidate(*previous, *handoff) : manager.prepareWaypointHandoff(*previous))))
     {
-      local = std::move(*previous);
-      route.last_progress_time_ = progress;
-      local_target_pt_ = old_target;
-      local_target_vel_ = old_velocity;
+      restore();
       plan_and_refine_success = false;
     }
+    if(handoff) recordHandoffLatency(solve_started);
     if (px4_offboard_.poll())
       return false;
     if (local_cancel_->load())
     {
       if (previous && plan_and_refine_success)
       {
-        local = std::move(*previous);
-        route.last_progress_time_ = progress;
-        local_target_pt_ = old_target;
-        local_target_vel_ = old_velocity;
+        restore();
       }
       manager.setLocalPlanningFailure("Local candidate superseded before publication.");
       return false;
+    }
+    if(plan_and_refine_success && previous && optional_replan_ && progress_candidate_check_enabled_ &&
+       !have_new_target_ && !pending_global_goal_ && !prepared_continuation_) {
+      const auto switch_time=handoff ? *handoff : local.start_time_;
+      const double old_elapsed=(switch_time-previous->start_time_).seconds();
+      if(safeToRetain(*previous,old_elapsed)) {
+        const double old_end=std::min(previous->duration_,old_elapsed+replan_progress_horizon_);
+        const double horizon=std::min(replan_progress_horizon_,local.duration_);
+        const double old_progress=referenceProgress(previous->position_traj_.evaluateDeBoorT(old_elapsed),
+                                                      previous->position_traj_.evaluateDeBoorT(old_end));
+        const double new_progress=referenceProgress(local.position_traj_.evaluateDeBoorT(0),
+                                                      local.position_traj_.evaluateDeBoorT(horizon));
+        if(progress_diagnostics_enabled_) reportDiagnostic(active_reported_goal_,GoalStatus::GLOBAL_READY,
+            "[REPLAN] old progress="+std::to_string(old_progress)+" m; new="+std::to_string(new_progress)+" m");
+        if(old_progress>progress_watchdog_min_distance_ && new_progress<replan_min_progress_ratio_*old_progress) {
+          restore();
+          reportDiagnostic(active_reported_goal_,GoalStatus::TRAJECTORY_READY,
+              "[REPLAN] KEEP_ACTIVE; optional candidate would reduce forward progress.");
+          return true;
+        }
+      }
     }
     have_new_target_ = false;
 
@@ -2506,12 +2681,9 @@ namespace ego_planner
     }
     if (plan_and_refine_success && !publishLocalSpline(offboard_generation))
     {
-      if (handoff && previous)
+      if (previous)
       {
-        local = std::move(*previous);
-        route.last_progress_time_ = progress;
-        local_target_pt_ = old_target;
-        local_target_vel_ = old_velocity;
+        restore();
         scheduled_previous_.reset();
         scheduled_ack_id_ = 0;
         manager.setLocalPlanningFailure("Scheduled publication refused or minimum lead expired.");
