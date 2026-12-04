@@ -95,6 +95,11 @@ namespace ego_planner
     int global_spline_budget_ms_ = 15;
 
     int local_refine_retime_retries_ = 2;
+    std::string local_retime_mode_ = "interior";
+    std::string local_feasibility_mode_ = "exact_extrema";
+    bool checkLocalFeasibility(UniformBspline &spline, double &ratio,
+                               std::string *decision = nullptr);
+    std::string localFeasibilityDetails(UniformBspline &spline);
     std::string local_planning_failure_;
     // Separate storage for the local executor and the single global worker.
     std::vector<std::string> local_diagnostics_, global_diagnostics_;

@@ -1,5 +1,6 @@
 // #include <fstream>
 #include <ego_planner/planner_manager.h>
+#include <ego_planner/local_spline_extrema.h>
 #include <array>
 #include <iomanip>
 #include <sstream>
@@ -114,6 +115,12 @@ namespace ego_planner
     global_spline_retime_retries_ = node->declare_parameter("manager/global_spline_retime_retries", 2);
     global_spline_budget_ms_ = node->declare_parameter("manager/global_spline_budget_ms", 15);
     local_refine_retime_retries_ = node->declare_parameter("manager/local_refine_retime_retries", 2);
+    local_retime_mode_ = node->declare_parameter<std::string>("manager/local_retime_mode", "interior");
+    local_feasibility_mode_ = node->declare_parameter<std::string>("manager/local_feasibility_mode", "exact_extrema");
+    if (local_retime_mode_ != "interior" && local_retime_mode_ != "uniform")
+      throw std::invalid_argument("manager/local_retime_mode must be interior or uniform");
+    if (local_feasibility_mode_ != "exact_extrema" && local_feasibility_mode_ != "control_points")
+      throw std::invalid_argument("manager/local_feasibility_mode must be exact_extrema or control_points");
     if (local_refine_retime_retries_ < 0 || local_refine_retime_retries_ > 5)
       throw std::invalid_argument("manager/local_refine_retime_retries must be in [0,5]");
     if (!std::isfinite(global_spline_sample_spacing_) || global_spline_sample_spacing_ <= 0.0 ||
@@ -138,6 +145,114 @@ namespace ego_planner
     global_optimizer_->setParam(node);
 
     visualization_ = vis;
+  }
+
+  bool EGOPlannerManager::checkLocalFeasibility(UniformBspline &spline, double &ratio,
+      std::string *decision)
+  {
+    // The local pipeline constructs cubic splines. Validate the knot vector
+    // before evaluating derivatives; fail closed on invalid numeric data.
+    ratio = std::numeric_limits<double>::infinity();
+    const auto invalid = [&](const char *why) {
+      if (decision)
+        *decision = std::string("selected feasibility=FAIL; ") + why;
+      return false;
+    };
+    const auto q = spline.getControlPoint();
+    const auto knots = spline.getKnot();
+    const double vlim = pp_.max_vel_ * (1.0 + pp_.feasibility_tolerance_) + 1e-4;
+    const double alim = pp_.max_acc_ * (1.0 + pp_.feasibility_tolerance_) + 1e-4;
+    if (q.rows() != 3 || q.cols() < 4 || !q.allFinite() ||
+        knots.size() != q.cols() + 4 || !knots.allFinite() ||
+        !std::isfinite(pp_.max_vel_) || pp_.max_vel_ <= 0.0 ||
+        !std::isfinite(pp_.max_acc_) || pp_.max_acc_ <= 0.0 ||
+        !std::isfinite(vlim) || vlim <= 0.0 || !std::isfinite(alim) || alim <= 0.0 ||
+        !std::isfinite(spline.getInterval()) || spline.getInterval() <= 0.0)
+      return invalid("invalid cubic spline or physical limits");
+    const Eigen::VectorXd widths = knots.tail(knots.size()-1) - knots.head(knots.size()-1);
+    if (!widths.allFinite() || widths.minCoeff() <= 0.0 ||
+        !std::isfinite(spline.getTimeSum()) || spline.getTimeSum() <= 0.0)
+      return invalid("invalid knot spans");
+
+    auto velocity = spline.getDerivative();
+    auto acceleration = velocity.getDerivative();
+    if (!velocity.getControlPoint().allFinite() || !acceleration.getControlPoint().allFinite())
+      return invalid("nonfinite derivative controls");
+
+    double cp_ratio = 1.0;
+    const bool cp_pass = spline.checkFeasibility(cp_ratio, false);
+    if (cp_pass || local_feasibility_mode_ == "control_points")
+    {
+      ratio = cp_pass ? 1.0 : cp_ratio;
+      if (decision)
+        *decision = "mode=" + local_feasibility_mode_ +
+            "; fast derivative-control-point test=" + (cp_pass ? "PASS" : "FAIL") +
+            "; selected feasibility=" + (cp_pass ? "PASS" : "FAIL");
+      return cp_pass;
+    }
+
+    // Only the conservative test failed. Compute exact component extrema
+    // over every cubic position span using actual knot times. Acceleration
+    // is linear, so its absolute maximum is attained at a span endpoint.
+    // No sampling approximation and no change to the configured limits.
+    Eigen::Vector3d vpeak = Eigen::Vector3d::Zero(), apeak = Eigen::Vector3d::Zero();
+    Eigen::Vector3d v0 = velocity.evaluateDeBoor(knots(3));
+    Eigen::Vector3d a0 = acceleration.evaluateDeBoor(knots(3));
+    if (!v0.allFinite() || !a0.allFinite())
+      return invalid("nonfinite initial derivatives");
+    for (Eigen::Index i = 3; i < q.cols(); ++i)
+    {
+      const double dt = knots(i+1) - knots(i);
+      const Eigen::Vector3d v1 = velocity.evaluateDeBoor(knots(i+1));
+      const Eigen::Vector3d a1 = acceleration.evaluateDeBoor(knots(i+1));
+      if (!v1.allFinite() || !a1.allFinite())
+        return invalid("nonfinite span derivatives");
+      for (int j = 0; j < 3; ++j)
+      {
+        const double peak = cubicSpanVelocityPeak(v0(j), v1(j), a0(j), a1(j), dt);
+        if (!std::isfinite(peak))
+          return invalid("nonfinite analytic velocity extremum");
+        vpeak(j) = std::max(vpeak(j), peak);
+        apeak(j) = std::max({apeak(j), std::abs(a0(j)), std::abs(a1(j))});
+      }
+      v0 = v1;
+      a0 = a1;
+    }
+    const double vp = vpeak.maxCoeff(), ap = apeak.maxCoeff();
+    const bool passed = vp <= vlim && ap <= alim;
+    // Use actual violating extrema, not the conservative control polygon,
+    // to choose the next retiming scale. Exact boundaries are rechecked
+    // after each solve, so this ratio is a proposal, not a certificate.
+    ratio = std::max({1.0, vp > vlim ? vp / pp_.max_vel_ : 1.0,
+                      ap > alim ? std::sqrt(ap / pp_.max_acc_) : 1.0});
+    if (decision)
+    {
+      std::ostringstream out;
+      out << std::fixed << std::setprecision(6)
+          << "mode=exact_extrema; control-point test=FAIL; analytic velocity |component| peaks XYZ=("
+          << vpeak.transpose() << ") m/s; effective limit=" << vlim
+          << "; analytic acceleration |component| peaks XYZ=(" << apeak.transpose()
+          << ") m/s^2; effective limit=" << alim
+          << "; selected feasibility=" << (passed ? "PASS (conservative false positive)" : "FAIL")
+          << "; selected retiming ratio=" << ratio;
+      *decision = out.str();
+    }
+    return passed;
+  }
+
+  std::string EGOPlannerManager::localFeasibilityDetails(UniformBspline &spline)
+  {
+    double ratio;
+    std::string decision;
+    checkLocalFeasibility(spline, ratio, &decision);
+    // Preserve the existing numerical CP diagnostics, but explicitly label
+    // them as bounds rather than the final decision in analytic mode.
+    auto bounds = feasibilityDetails(spline, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+    const std::string label = "componentwise feasibility=";
+    const auto index = bounds.find(label);
+    if (index != std::string::npos)
+      bounds.replace(index, label.size(), "control-point feasibility=");
+    return bounds + "; " + decision;
   }
 
   bool EGOPlannerManager::sampleGridRoute(const Eigen::Vector3d &start, const Eigen::Vector3d &end,
@@ -564,7 +679,7 @@ namespace ego_planner
         double ratio;
         bool flag_step_2_success = true;
         int retime_attempt = 0;
-        while (!pos.checkFeasibility(ratio, false))
+        while (!checkLocalFeasibility(pos, ratio))
         {
           if (grid_map_->searchCanceled() || !std::isfinite(ratio) ||
               ratio <= 1.0 || retime_attempt >= local_refine_retime_retries_)
@@ -578,7 +693,7 @@ namespace ego_planner
                std::to_string(local_refine_retime_retries_) + "; checker ratio=" + std::to_string(ratio) +
                "; exact start boundary retained.");
           note("[KINEMATICS] Local before refinement: " +
-               feasibilityDetails(pos, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+               localFeasibilityDetails(pos));
           Eigen::MatrixXd optimal_control_points;
           flag_step_2_success = refineTrajAlgo(pos, start_end_derivatives, 1.02 * ratio, ts,
                                                optimal_control_points, start_pt);
@@ -587,8 +702,8 @@ namespace ego_planner
           pos = UniformBspline(optimal_control_points, 3, ts);
           pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
           note("[KINEMATICS] Local after refinement: " +
-               feasibilityDetails(pos, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
-          if (pos.checkFeasibility(ratio, false))
+               localFeasibilityDetails(pos));
+          if (checkLocalFeasibility(pos, ratio))
             note("Time reallocation, refinement and hard kinematic validation succeeded.");
         }
 
@@ -651,13 +766,14 @@ namespace ego_planner
     // The local optimizer's soft feasibility cost is not an acceptance test.
     pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
     double final_ratio;
-    if (!pos.getControlPoint().allFinite() || !pos.checkFeasibility(final_ratio, false))
+    if (!pos.getControlPoint().allFinite() || !checkLocalFeasibility(pos, final_ratio))
     {
       local_planning_failure_ = "Final local spline failed hard kinematic validation.";
       note("[KINEMATICS] Final local rejection: " +
-           feasibilityDetails(pos, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+           localFeasibilityDetails(pos));
       return false;
     }
+    note("[KINEMATICS] Final local validation: " + localFeasibilityDetails(pos));
     const Eigen::Vector3d actual_p = pos.evaluateDeBoorT(0.0);
     const Eigen::Vector3d actual_v = pos.getDerivative().evaluateDeBoorT(0.0);
     const Eigen::Vector3d actual_a = pos.getDerivative().getDerivative().evaluateDeBoorT(0.0);
@@ -857,15 +973,15 @@ namespace ego_planner
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
     double ratio;
     const char *reason = "kinematic limit";
-    const bool feasible = spline.checkFeasibility(ratio, false);
+    const bool feasible = checkLocalFeasibility(spline, ratio);
     const bool validated = feasible &&
         validateGlobalSpline(*grid_map_, spline, 0.0, spline.getTimeSum(), deadline, &reason);
     // Format diagnostics after the existing time-bounded safety validation.
     local_diagnostics_.push_back(boundaryDetails());
     local_diagnostics_.push_back("[KINEMATICS] Handoff before boundary correction: " +
-        feasibilityDetails(candidate, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+        localFeasibilityDetails(candidate));
     local_diagnostics_.push_back("[KINEMATICS] Handoff after boundary correction: " +
-        feasibilityDetails(spline, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+        localFeasibilityDetails(spline));
     if (!validated)
     {
       if (!feasible)
@@ -906,10 +1022,10 @@ namespace ego_planner
     }
     candidate.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
     double ratio;
-    if (!candidate.checkFeasibility(ratio, false))
+    if (!checkLocalFeasibility(candidate, ratio))
     {
       local_diagnostics_.push_back("[KINEMATICS] Scheduled candidate: " +
-          feasibilityDetails(candidate, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+          localFeasibilityDetails(candidate));
       local_planning_failure_ = "Scheduled handoff failed hard kinematic validation.";
       return false;
     }
@@ -921,7 +1037,7 @@ namespace ego_planner
     }
     local_data_.start_time_ = handoff;
     local_diagnostics_.push_back("[KINEMATICS] Scheduled candidate passed: " +
-        feasibilityDetails(candidate, pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_));
+        localFeasibilityDetails(candidate));
     return true;
   }
 
@@ -1608,18 +1724,50 @@ namespace ego_planner
     Eigen::MatrixXd ctrl_pts;
 
     // std::cout << "ratio: " << ratio << std::endl;
-    // Uniform retiming followed by a fresh fit. Preserve the exact
-    // initial P/V/A, and keep the original candidate endpoint.
+    // Select the timing seed independently of the exact boundary fit.
+    // The original interior-knot stretch preserves boundary knot spacing
+    // in the seed; the final refit remains uniform for the local optimizer.
     const double old_duration = traj.getTimeSum();
     const int spans = static_cast<int>(traj.getControlPoint().cols()) - 3;
-    if (spans < 4 || !std::isfinite(ratio) || ratio <= 1.0)
+    if (spans < 4 || !std::isfinite(ratio) || ratio <= 1.0 ||
+        !std::isfinite(old_duration) || old_duration <= 0.0)
       return false;
     const Eigen::Vector3d end_position = traj.evaluateDeBoorT(old_duration);
     vector<Eigen::Vector3d> samples;
     samples.reserve(spans + 1);
-    for (int i = 0; i <= spans; ++i)
-      samples.push_back(traj.evaluateDeBoorT(old_duration * i / spans));
-    ts = old_duration * ratio / spans;
+    double new_duration = old_duration * ratio;
+    if (local_retime_mode_ == "interior" && spans > 4)
+    {
+      UniformBspline stretched = traj;
+      stretched.lengthenTime(ratio);
+      new_duration = stretched.getTimeSum();
+      const auto knots = stretched.getKnot();
+      if (!std::isfinite(new_duration) || new_duration <= old_duration ||
+          !knots.allFinite() ||
+          (knots.tail(knots.size()-1) - knots.head(knots.size()-1)).minCoeff() <= 0.0)
+        return false;
+      for (int i = 0; i <= spans; ++i)
+        samples.push_back(stretched.evaluateDeBoorT(new_duration * i / spans));
+    }
+    else
+    {
+      // lengthenTime has no interior interval when spans == 4.
+      // Keep the existing uniform method for that short-spline case.
+      if (local_retime_mode_ == "interior")
+        local_diagnostics_.push_back("[RETIME] No stretchable interior spans; using uniform fallback.");
+      for (int i = 0; i <= spans; ++i)
+        samples.push_back(traj.evaluateDeBoorT(old_duration * i / spans));
+    }
+    ts = new_duration / spans;
+    local_diagnostics_.push_back("[RETIME] mode=" + local_retime_mode_ +
+        "; applied=" + (local_retime_mode_ == "interior" && spans > 4 ? "interior" : "uniform") +
+        "; requested scale=" + std::to_string(ratio) +
+        "; duration " + std::to_string(old_duration) + " -> " + std::to_string(new_duration) +
+        " s; spans=" + std::to_string(spans) + "; new uniform dt=" + std::to_string(ts) +
+        " s; exact start/end boundary reconstruction retained.");
+    if (!std::isfinite(ts) || ts <= 0.0 ||
+        !std::all_of(samples.begin(), samples.end(), [](const Eigen::Vector3d &p) { return p.allFinite(); }))
+      return false;
     UniformBspline::parameterizeToBspline(ts, samples, start_end_derivative, ctrl_pts);
     if (ctrl_pts.rows() != 3 || ctrl_pts.cols() < 7 || !ctrl_pts.allFinite() ||
         !std::isfinite(ts) || ts <= 0.0)
