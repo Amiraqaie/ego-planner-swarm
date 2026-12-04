@@ -1,6 +1,7 @@
 // #include <fstream>
 #include <ego_planner/planner_manager.h>
 #include <ego_planner/local_spline_extrema.h>
+#include <ego_planner/local_qp_repair.h>
 #include <array>
 #include <iomanip>
 #include <sstream>
@@ -114,6 +115,26 @@ namespace ego_planner
     global_spline_turn_weight_ = node->declare_parameter("manager/global_spline_turn_weight", 1.0);
     global_spline_retime_retries_ = node->declare_parameter("manager/global_spline_retime_retries", 2);
     global_spline_budget_ms_ = node->declare_parameter("manager/global_spline_budget_ms", 15);
+    local_skip_feasible_refinement_ = node->declare_parameter("manager/local_skip_feasible_refinement", true);
+    local_qp_repair_enabled_ = node->declare_parameter("manager/local_qp_repair_enabled", true);
+    local_adaptive_knot_enabled_ = node->declare_parameter("manager/local_adaptive_knot_enabled", true);
+    local_preserve_global_timing_ = node->declare_parameter("manager/local_preserve_global_timing", true);
+    local_preserve_previous_timing_ = node->declare_parameter("manager/local_preserve_previous_timing", true);
+    local_adaptive_start_enabled_ = node->declare_parameter("manager/local_adaptive_start_enabled", true);
+    local_max_knot_interval_ = node->declare_parameter("manager/local_max_knot_interval", 0.65);
+    local_endpoint_tolerance_ = node->declare_parameter("manager/local_endpoint_tolerance", 0.25);
+    local_validation_budget_ms_ = node->declare_parameter("manager/local_validation_budget_ms", 30.0);
+    local_qp_budget_ms_ = node->declare_parameter("manager/local_qp_budget_ms", 20.0);
+    local_max_spans_ = node->declare_parameter("manager/local_max_spans", 128);
+    local_qp_iterations_ = node->declare_parameter("manager/local_qp_iterations", 2000);
+    if (!std::isfinite(local_max_knot_interval_) || local_max_knot_interval_ < 0.05 ||
+        !std::isfinite(local_endpoint_tolerance_) || local_endpoint_tolerance_ <= 0.0 ||
+        !std::isfinite(local_validation_budget_ms_) || local_validation_budget_ms_ <= 0.0 ||
+        local_validation_budget_ms_ > 100.0 || !std::isfinite(local_qp_budget_ms_) ||
+        local_qp_budget_ms_ <= 0.0 || local_qp_budget_ms_ > 100.0 ||
+        local_max_spans_ < 6 || local_max_spans_ > 256 || local_qp_iterations_ < 1 ||
+        local_qp_iterations_ > 10000)
+      throw std::invalid_argument("Invalid adaptive local planning parameters");
     local_refine_retime_retries_ = node->declare_parameter("manager/local_refine_retime_retries", 2);
     local_retime_mode_ = node->declare_parameter<std::string>("manager/local_retime_mode", "interior");
     local_feasibility_mode_ = node->declare_parameter<std::string>("manager/local_feasibility_mode", "exact_extrema");
@@ -320,6 +341,41 @@ namespace ego_planner
     return true;
   }
 
+  bool EGOPlannerManager::validateLocalCandidate(UniformBspline &spline,
+      const Eigen::Vector3d &target, const char **reason)
+  {
+    double ratio;
+    *reason = "kinematic limit";
+    spline.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+    if (!checkLocalFeasibility(spline, ratio)) return false;
+    *reason = "local endpoint error";
+    if ((spline.evaluateDeBoorT(spline.getTimeSum()) - target).norm() > local_endpoint_tolerance_)
+      return false;
+    *reason = "collision or validation timeout";
+    if (grid_map_->searchCanceled()) return false;
+    if (!grid_map_->useFreeSpaceOnly())
+      return !bspline_optimizer_->trajectoryInCollision(spline);
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double,std::milli>(local_validation_budget_ms_));
+    return validateGlobalSpline(*grid_map_, spline, 0.0, spline.getTimeSum(), deadline, reason);
+  }
+
+  int EGOPlannerManager::adaptiveSpans(double duration, int spans,
+      const vector<Eigen::Vector3d> &d) const
+  {
+    if (!local_adaptive_knot_enabled_ || d.size()!=4 || !std::isfinite(duration)) return spans;
+    double cap=local_max_knot_interval_;
+    const double limit=pp_.max_vel_*(1.0+pp_.feasibility_tolerance_)+1e-4;
+    for(int end=0;end<2;++end)
+      for(int axis=0;axis<3;++axis) {
+        const double a=std::abs(d[2+end](axis)), room=limit-std::abs(d[end](axis));
+        if(a>1e-8 && room>0.0) cap=std::min(cap, 1.8*room/a);
+      }
+    const double desired=std::ceil(duration/std::max(0.05,cap));
+    return std::max(spans,static_cast<int>(std::min<double>(local_max_spans_,desired)));
+  }
+
   double EGOPlannerManager::localKnotInterval() const
   {
     return pp_.ctrl_pt_dist / pp_.max_vel_ * 1.5;
@@ -331,7 +387,7 @@ namespace ego_planner
       return false;
 
     const double duration = local_data_.duration_;
-    const double next_sample = elapsed + localKnotInterval();
+    const double next_sample = elapsed + (local_preserve_previous_timing_ ? local_data_.position_traj_.getInterval() : localKnotInterval());
     return std::isfinite(elapsed) && elapsed >= 0.0 &&
            std::isfinite(duration) && elapsed < duration &&
            next_sample > elapsed && next_sample < duration + 1e-3;
@@ -339,7 +395,7 @@ namespace ego_planner
 
   bool EGOPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
-                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed, double knot_scale)
+                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed, double knot_scale, bool hot_start)
   {
     bspline_optimizer_->setGlobalTrackingReference({});
     static int count = 0;
@@ -364,6 +420,9 @@ namespace ego_planner
 
     // STEP 1: INIT. Leave room for acceleration and velocity limits.
     double ts = localKnotInterval();
+    if (local_adaptive_start_enabled_ && !hot_start)
+      ts = std::min(ts, local_max_knot_interval_);
+    note(std::string("[INIT] ") + (hot_start ? "HOT exact executing P/V/A" : "COLD exact measured P/V/A"));
     vector<Eigen::Vector3d> point_set, start_end_derivatives;
     static bool flag_first_call = true, flag_force_polynomial = false;
     bool flag_regenerate = false;
@@ -440,6 +499,8 @@ namespace ego_planner
       {
 
         const double t_cur = (rclcpp::Clock().now() - local_data_.start_time_).seconds();
+        if (local_preserve_previous_timing_ && hot_start)
+          ts = local_data_.position_traj_.getInterval();
         if (!canReuseLocalTrajectory(t_cur))
         {
           local_planning_failure_ = "Previous local spline expired or has insufficient samples.";
@@ -478,6 +539,14 @@ namespace ego_planner
         if (!std::isfinite(pseudo_arc_length.back()) || pseudo_arc_length.back() <= 0.0)
           return false;
 
+        if (local_preserve_previous_timing_ && hot_start && segment_point.size() >= 6 &&
+            segment_point.size() < static_cast<size_t>(local_max_spans_))
+        {
+          point_set=segment_point;
+          point_set.push_back(local_target_pt);
+          note("[INIT] Previous trajectory timed samples retained; dt=" + std::to_string(ts));
+        }
+        else {
         double sample_length = 0;
         double cps_dist = pp_.ctrl_pt_dist * 1.5; // cps_dist will be divided by 1.5 in the next
         size_t id = 0;
@@ -500,6 +569,7 @@ namespace ego_planner
           }
           point_set.push_back(local_target_pt);
         } while (point_set.size() < 7); // If the start point is very close to end point, this will help
+        }
 
         start_end_derivatives.push_back(local_data_.velocity_traj_.evaluateDeBoorT(t_cur));
         start_end_derivatives.push_back(local_target_vel);
@@ -523,6 +593,30 @@ namespace ego_planner
     if (flag_randomPolyTraj && polynomial_seed)
       note(route_seed ? "Random polynomial requested, but global geometry supplied the seed." :
                         "Using randomized polynomial initialization.");
+    if (route_seed && local_preserve_global_timing_ && global_data_.hasSmoothReference())
+    {
+      const double begin=global_data_.local_reference_start_, end=global_data_.local_reference_end_;
+      const double duration=end-begin;
+      if (std::isfinite(duration) && duration>0.05 &&
+          (global_data_.referencePosition(begin)-start_pt).norm()<local_endpoint_tolerance_ &&
+          (global_data_.referencePosition(end)-local_target_pt).norm()<local_endpoint_tolerance_)
+      {
+        const int spans=adaptiveSpans(duration, std::max(6,static_cast<int>(point_set.size())-1),
+                                     {start_vel,local_target_vel,start_acc,Eigen::Vector3d::Zero()});
+        ts=duration/spans;
+        point_set.clear();
+        auto &mapping=global_data_.local_knot_reference_times_;
+        mapping.clear();
+        for(int i=0;i<=spans;++i) {
+          const double t=begin+duration*i/spans;
+          point_set.push_back(global_data_.referencePosition(t)); mapping.push_back(t);
+        }
+        point_set.front()=start_pt; point_set.back()=local_target_pt;
+        start_end_derivatives[1]=local_target_vel;
+        start_end_derivatives[3].setZero();
+        note("[INIT] Timed global reference seed; dt="+std::to_string(ts)+"; spans="+std::to_string(spans));
+      }
+    }
     Eigen::MatrixXd ctrl_pts, ctrl_pts_temp;
     ts *= knot_scale;
     UniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
@@ -658,7 +752,7 @@ namespace ego_planner
         {
           note("Global-geometry seed exhausted; retrying original polynomial seed.");
           const bool success = reboundReplan(start_pt, start_vel, start_acc, local_target_pt,
-                                               local_target_vel, true, flag_randomPolyTraj, false, knot_scale);
+                                               local_target_vel, true, flag_randomPolyTraj, false, knot_scale, hot_start);
           if (!success && guide_failed)
             local_planning_failure_ = failure;
           return success;
@@ -698,7 +792,7 @@ namespace ego_planner
                localFeasibilityDetails(pos));
           Eigen::MatrixXd optimal_control_points;
           flag_step_2_success = refineTrajAlgo(pos, start_end_derivatives, 1.02 * ratio, ts,
-                                               optimal_control_points, start_pt);
+                                               optimal_control_points, start_pt, local_target_pt);
           if (!flag_step_2_success)
             break;
           pos = UniformBspline(optimal_control_points, 3, ts);
@@ -719,7 +813,7 @@ namespace ego_planner
           {
             note("Refinement fallback: retry original polynomial seed.");
             return reboundReplan(start_pt, start_vel, start_acc, local_target_pt, local_target_vel,
-                                 true, flag_randomPolyTraj, false, knot_scale);
+                                 true, flag_randomPolyTraj, false, knot_scale, hot_start);
           }
           printf("\033[34mThis refined trajectory hits obstacles. It doesn't matter if appeares occasionally. But if continously appearing, Increase parameter \"lambda_fitness\".\n\033[0m");
           continous_failures_count_++;
@@ -785,6 +879,13 @@ namespace ego_planner
     {
       local_planning_failure_ = "Final local spline did not retain the exact start boundary.";
       note("[KINEMATICS] Final local P/V/A continuity check failed.");
+      return false;
+    }
+    const char *final_reason="validation failed";
+    if (!validateLocalCandidate(pos, local_target_pt, &final_reason))
+    {
+      local_planning_failure_=std::string("Final local candidate rejected: ")+final_reason;
+      note("[VALIDATION] "+local_planning_failure_);
       return false;
     }
     // Intermediate waypoint proximity is not an acceptance constraint.
@@ -1721,7 +1822,7 @@ namespace ego_planner
   }
 
   bool EGOPlannerManager::refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points,
-                                        const Eigen::Vector3d &start_position)
+                                        const Eigen::Vector3d &start_position, const Eigen::Vector3d &target)
   {
     Eigen::MatrixXd ctrl_pts;
 
@@ -1730,11 +1831,12 @@ namespace ego_planner
     // The original interior-knot stretch preserves boundary knot spacing
     // in the seed; the final refit remains uniform for the local optimizer.
     const double old_duration = traj.getTimeSum();
-    const int spans = static_cast<int>(traj.getControlPoint().cols()) - 3;
+    const int old_spans = static_cast<int>(traj.getControlPoint().cols()) - 3;
+    int spans=old_spans;
     if (spans < 4 || !std::isfinite(ratio) || ratio <= 1.0 ||
         !std::isfinite(old_duration) || old_duration <= 0.0)
       return false;
-    const Eigen::Vector3d end_position = traj.evaluateDeBoorT(old_duration);
+    const Eigen::Vector3d end_position = target;
     vector<Eigen::Vector3d> samples;
     samples.reserve(spans + 1);
     double new_duration = old_duration * ratio;
@@ -1748,6 +1850,7 @@ namespace ego_planner
           !knots.allFinite() ||
           (knots.tail(knots.size()-1) - knots.head(knots.size()-1)).minCoeff() <= 0.0)
         return false;
+      spans=adaptiveSpans(new_duration,old_spans,start_end_derivative);
       for (int i = 0; i <= spans; ++i)
         samples.push_back(stretched.evaluateDeBoorT(new_duration * i / spans));
     }
@@ -1757,6 +1860,7 @@ namespace ego_planner
       // Keep the existing uniform method for that short-spline case.
       if (local_retime_mode_ == "interior")
         local_diagnostics_.push_back("[RETIME] No stretchable interior spans; using uniform fallback.");
+      spans=adaptiveSpans(new_duration,old_spans,start_end_derivative);
       for (int i = 0; i <= spans; ++i)
         samples.push_back(traj.evaluateDeBoorT(old_duration * i / spans));
     }
@@ -1789,9 +1893,60 @@ namespace ego_planner
     for (double t = 0; t < traj.getTimeSum() + 1e-4; t += t_step)
       optimizer->ref_pts_.push_back(traj.evaluateDeBoorT(t));
 
-    bool success = optimizer->BsplineOptimizeTrajRefine(ctrl_pts, ts, optimal_control_points);
-
-    return success;
+    const char *reason="validation failed";
+    const bool refit_valid=validateLocalCandidate(traj,target,&reason);
+    local_diagnostics_.push_back("[REFIT] "+localFeasibilityDetails(traj)+
+        (refit_valid ? "; full validation PASS" : std::string("; rejected: ")+reason));
+    if (refit_valid && local_skip_feasible_refinement_) {
+      optimal_control_points=ctrl_pts;
+      local_diagnostics_.push_back("[REFIT] Accepted uniform refit; skipped L-BFGS.");
+      return true;
+    }
+    const bool success=optimizer->BsplineOptimizeTrajRefine(ctrl_pts,ts,optimal_control_points);
+    if (success && optimal_control_points.allFinite()) {
+      UniformBspline refined(optimal_control_points,3,ts);
+      const bool valid=validateLocalCandidate(refined,target,&reason);
+      local_diagnostics_.push_back("[REFINE] "+localFeasibilityDetails(refined)+
+          (valid ? "; full validation PASS" : std::string("; rejected: ")+reason));
+      if(valid) return true;
+    }
+    if(refit_valid) {
+      optimal_control_points=ctrl_pts;
+      local_diagnostics_.push_back("[REFINE] Restored validated refit.");
+      return true;
+    }
+    if(!success || optimal_control_points.rows()!=3 ||
+       optimal_control_points.cols()!=ctrl_pts.cols() || !optimal_control_points.allFinite())
+      optimal_control_points=ctrl_pts;
+    if(local_qp_repair_enabled_ && !grid_map_->searchCanceled()) {
+      auto repaired=optimal_control_points;
+      const auto deadline=std::chrono::steady_clock::now()+
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::duration<double,std::milli>(local_qp_budget_ms_));
+      const double v=pp_.max_vel_*(1+pp_.feasibility_tolerance_)+1e-4-1e-6;
+      const double a=pp_.max_acc_*(1+pp_.feasibility_tolerance_)+1e-4-1e-6;
+      bool solved=true;
+      for(int axis=0;axis<3 && solved;++axis) {
+        std::vector<double> q(repaired.cols());
+        for(Eigen::Index i=0;i<repaired.cols();++i) q[i]=repaired(axis,i);
+        solved=repairAxis(q,ts,v,a,local_qp_iterations_,deadline);
+        if(solved) for(Eigen::Index i=0;i<repaired.cols();++i) repaired(axis,i)=q[i];
+      }
+      if(solved) {
+        UniformBspline candidate(repaired,3,ts);
+        const bool valid=validateLocalCandidate(candidate,target,&reason);
+        local_diagnostics_.push_back("[QP] "+localFeasibilityDetails(candidate)+
+            (valid ? "; full validation PASS" : std::string("; rejected: ")+reason));
+        if(valid) {optimal_control_points=repaired;return true;}
+      } else local_diagnostics_.push_back("[QP] No converged feasible projection within budget; retry timing.");
+    }
+    // Return a finite, dynamically infeasible seed for the existing bounded
+    // retiming loop. A dynamically feasible but unsafe candidate must fail.
+    UniformBspline retry(optimal_control_points,3,ts);
+    retry.setPhysicalLimits(pp_.max_vel_,pp_.max_acc_,pp_.feasibility_tolerance_);
+    double retry_ratio;
+    return !grid_map_->searchCanceled() && !checkLocalFeasibility(retry,retry_ratio) &&
+        std::isfinite(retry_ratio) && retry_ratio>1.0;
   }
 
   void EGOPlannerManager::updateTrajInfo(const UniformBspline &position_traj, const rclcpp::Time time_now)

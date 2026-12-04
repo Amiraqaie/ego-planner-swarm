@@ -32,7 +32,7 @@ namespace ego_planner
     /* main planning interface */
     bool reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel, Eigen::Vector3d start_acc,
                        Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed = true,
-                       double knot_scale = 1.0);
+                       double knot_scale = 1.0, bool hot_start = false);
     bool canReuseLocalTrajectory(double elapsed) const;
     bool EmergencyStop(Eigen::Vector3d stop_pos);
     std::optional<GlobalTrajData> buildGlobalReference(
@@ -94,6 +94,15 @@ namespace ego_planner
     int global_spline_retime_retries_ = 2;
     int global_spline_budget_ms_ = 15;
 
+    bool local_skip_feasible_refinement_ = true, local_qp_repair_enabled_ = true;
+    bool local_adaptive_knot_enabled_ = true, local_preserve_global_timing_ = true;
+    bool local_preserve_previous_timing_ = true, local_adaptive_start_enabled_ = true;
+    double local_max_knot_interval_ = 0.65, local_endpoint_tolerance_ = 0.25;
+    double local_validation_budget_ms_ = 30.0, local_qp_budget_ms_ = 20.0;
+    int local_max_spans_ = 128, local_qp_iterations_ = 2000;
+    bool validateLocalCandidate(UniformBspline &spline, const Eigen::Vector3d &target,
+                                const char **reason);
+    int adaptiveSpans(double duration, int spans, const vector<Eigen::Vector3d> &derivatives) const;
     int local_refine_retime_retries_ = 2;
     std::string local_retime_mode_ = "interior";
     std::string local_feasibility_mode_ = "exact_extrema";
@@ -132,7 +141,7 @@ namespace ego_planner
                         double &time_inc);
 
     bool refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points,
-                        const Eigen::Vector3d &start_position);
+                        const Eigen::Vector3d &start_position, const Eigen::Vector3d &target);
 
     // !SECTION stable
 

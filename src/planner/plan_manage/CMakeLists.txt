@@ -52,6 +52,9 @@ if(BUILD_TESTING)
   add_executable(local_spline_extrema_test test/test_local_spline_extrema.cpp)
   target_include_directories(local_spline_extrema_test PRIVATE include)
   add_test(NAME local_spline_extrema COMMAND local_spline_extrema_test)
+  add_executable(local_qp_repair_test test/test_local_qp_repair.cpp)
+  target_include_directories(local_qp_repair_test PRIVATE include)
+  add_test(NAME local_qp_repair COMMAND local_qp_repair_test)
 endif()
 
 include_directories(
