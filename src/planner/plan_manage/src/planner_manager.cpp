@@ -357,7 +357,8 @@ namespace ego_planner
     spline.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
     if (!checkLocalFeasibility(spline, ratio)) return false;
     *reason = "local endpoint error";
-    if ((spline.evaluateDeBoorT(spline.getTimeSum()) - target).norm() > local_endpoint_tolerance_)
+    const Eigen::Vector3d endpoint=spline.evaluateDeBoorT(spline.getTimeSum());
+    if (!endpoint.allFinite() || !target.allFinite() || (endpoint - target).norm() > local_endpoint_tolerance_)
       return false;
     *reason = "collision or validation timeout";
     if (grid_map_->searchCanceled()) return false;
@@ -389,7 +390,7 @@ namespace ego_planner
     return pp_.ctrl_pt_dist / pp_.max_vel_ * 1.5;
   }
 
-  bool EGOPlannerManager::canReuseLocalTrajectory(double elapsed) const
+  bool EGOPlannerManager::canReuseLocalTrajectory(double elapsed)
   {
     if (local_data_.start_time_.nanoseconds() == 0)
       return false;
@@ -403,7 +404,7 @@ namespace ego_planner
 
   bool EGOPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
-                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed, double knot_scale, bool hot_start)
+                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed, double knot_scale, bool hot_start, double previous_seed_elapsed)
   {
     bspline_optimizer_->setGlobalTrackingReference({});
     static int count = 0;
@@ -506,7 +507,8 @@ namespace ego_planner
       else // Initial path generated from previous trajectory.
       {
 
-        const double t_cur = (rclcpp::Clock().now() - local_data_.start_time_).seconds();
+        const double t_cur = previous_seed_elapsed >= 0.0 ? previous_seed_elapsed :
+            (rclcpp::Clock().now() - local_data_.start_time_).seconds();
         if (local_preserve_previous_timing_ && hot_start)
           ts = local_data_.position_traj_.getInterval();
         if (!canReuseLocalTrajectory(t_cur))
@@ -642,9 +644,27 @@ namespace ego_planner
 
     // Soft short-horizon forward displacement objective; not a minimum speed.
     Eigen::Vector3d forward=Eigen::Vector3d::Zero();
-    if(global_data_.hasSmoothReference())
-      forward=global_data_.referencePosition(std::min(global_data_.local_reference_end_,
-          global_data_.local_reference_start_+local_progress_horizon_))-start_pt;
+    if(global_data_.hasSmoothReference()) {
+      // Spatial look-ahead: even a reference with a slow time profile should
+      // not prescribe a near-zero progress target. Limit the look-ahead to
+      // the current ordered local reference and use its chord at bends.
+      const double begin=global_data_.local_reference_start_, end=global_data_.local_reference_end_;
+      const double wanted=local_progress_fraction_*pp_.max_vel_*local_progress_horizon_;
+      if(std::isfinite(begin) && std::isfinite(end) && end>begin && wanted>0) {
+        const int steps=static_cast<int>(std::clamp(std::ceil((end-begin)/0.1),1.,512.));
+        Eigen::Vector3d prev=global_data_.referencePosition(begin);
+        double arc=0;
+        for(int i=1;i<=steps;++i) {
+          const Eigen::Vector3d next=global_data_.referencePosition(begin+(end-begin)*i/steps);
+          const double length=(next-prev).norm();
+          if(!std::isfinite(length)) {forward.setZero();break;}
+          if(length>1e-8 && arc+length>=wanted) {
+            forward=prev+((wanted-arc)/length)*(next-prev)-start_pt;break;
+          }
+          arc+=length;forward=next-start_pt;prev=next;
+        }
+      }
+    }
     const double distance=forward.norm();
     const double progress_target=std::min({distance, (local_target_pt-start_pt).norm(),
         local_progress_fraction_*pp_.max_vel_*local_progress_horizon_});
@@ -1914,7 +1934,22 @@ namespace ego_planner
       optimizer->ref_pts_.push_back(traj.evaluateDeBoorT(t));
 
     const char *reason="validation failed";
-    const bool refit_valid=validateLocalCandidate(traj,target,&reason);
+    const auto validate=[&](UniformBspline &candidate) {
+      if(!validateLocalCandidate(candidate,target,&reason)) return false;
+      const double t=candidate.getTimeSum();
+      const auto v=candidate.getDerivative();
+      auto velocity=v, acceleration=velocity.getDerivative();
+      if((candidate.evaluateDeBoorT(0)-start_position).norm()>1e-6 ||
+         (velocity.evaluateDeBoorT(0)-start_end_derivative[0]).norm()>1e-6 ||
+         (acceleration.evaluateDeBoorT(0)-start_end_derivative[2]).norm()>1e-6 ||
+         (candidate.evaluateDeBoorT(t)-target).norm()>1e-6 ||
+         (velocity.evaluateDeBoorT(t)-start_end_derivative[1]).norm()>1e-6 ||
+         (acceleration.evaluateDeBoorT(t)-start_end_derivative[3]).norm()>1e-6) {
+        reason="refit boundary P/V/A mismatch";return false;
+      }
+      return true;
+    };
+    const bool refit_valid=validate(traj);
     local_diagnostics_.push_back("[REFIT] "+localFeasibilityDetails(traj)+
         (refit_valid ? "; full validation PASS" : std::string("; rejected: ")+reason));
     if (refit_valid && local_skip_feasible_refinement_) {
@@ -1923,9 +1958,10 @@ namespace ego_planner
       return true;
     }
     const bool success=optimizer->BsplineOptimizeTrajRefine(ctrl_pts,ts,optimal_control_points);
-    if (success && optimal_control_points.allFinite()) {
+    if (success && optimal_control_points.rows()==3 && optimal_control_points.cols()==ctrl_pts.cols() &&
+        optimal_control_points.allFinite()) {
       UniformBspline refined(optimal_control_points,3,ts);
-      const bool valid=validateLocalCandidate(refined,target,&reason);
+      const bool valid=validate(refined);
       local_diagnostics_.push_back("[REFINE] "+localFeasibilityDetails(refined)+
           (valid ? "; full validation PASS" : std::string("; rejected: ")+reason));
       if(valid) return true;
@@ -1954,7 +1990,7 @@ namespace ego_planner
       }
       if(solved) {
         UniformBspline candidate(repaired,3,ts);
-        const bool valid=validateLocalCandidate(candidate,target,&reason);
+        const bool valid=validate(candidate);
         local_diagnostics_.push_back("[QP] "+localFeasibilityDetails(candidate)+
             (valid ? "; full validation PASS" : std::string("; rejected: ")+reason));
         if(valid) {optimal_control_points=repaired;return true;}

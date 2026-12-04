@@ -2619,6 +2619,12 @@ namespace ego_planner
         return false;
       }
     }
+    double seed_elapsed=-1.0;
+    if(previous) {
+      const auto sample_time=handoff ? *handoff : rclcpp::Clock().now();
+      seed_elapsed=(sample_time-previous->start_time_).seconds();
+      if(!handoff) EGOPlannerManager::evaluateLocalCommand(*previous,sample_time,start_pt_,start_vel_,start_acc_);
+    }
     getLocalTarget();
 
     auto map = planner_manager_->grid_map_;
@@ -2627,7 +2633,8 @@ namespace ego_planner
     const auto solve_started=std::chrono::steady_clock::now();
     bool plan_and_refine_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_,
-            (handoff.has_value() || have_new_target_ || flag_use_poly_init), flag_randomPolyTraj, true, scale, previous.has_value());
+            (have_new_target_ || flag_use_poly_init || !previous || !manager.canReuseLocalTrajectory(seed_elapsed)),
+            flag_randomPolyTraj, !watchdog_replan_, scale, previous.has_value(), seed_elapsed);
     map->setSearchCancellation(nullptr);
     if (previous && (!plan_and_refine_success || !(handoff ?
         validateScheduledCandidate(*previous, *handoff) : manager.prepareWaypointHandoff(*previous))))
@@ -2651,7 +2658,8 @@ namespace ego_planner
        !have_new_target_ && !pending_global_goal_ && !prepared_continuation_) {
       const auto switch_time=handoff ? *handoff : local.start_time_;
       const double old_elapsed=(switch_time-previous->start_time_).seconds();
-      if(safeToRetain(*previous,old_elapsed)) {
+      if(safeToRetain(*previous,(rclcpp::Clock().now()-previous->start_time_).seconds()) &&
+         old_elapsed>=0.0 && previous->duration_-old_elapsed>=replan_progress_horizon_) {
         const double old_end=std::min(previous->duration_,old_elapsed+replan_progress_horizon_);
         const double horizon=std::min(replan_progress_horizon_,local.duration_);
         const double old_progress=referenceProgress(previous->position_traj_.evaluateDeBoorT(old_elapsed),
@@ -2660,15 +2668,16 @@ namespace ego_planner
                                                       local.position_traj_.evaluateDeBoorT(horizon));
         if(progress_diagnostics_enabled_) reportDiagnostic(active_reported_goal_,GoalStatus::GLOBAL_READY,
             "[REPLAN] old progress="+std::to_string(old_progress)+" m; new="+std::to_string(new_progress)+" m");
-        if(old_progress>progress_watchdog_min_distance_ && new_progress<replan_min_progress_ratio_*old_progress) {
+        if(old_progress>1e-4 && new_progress<replan_min_progress_ratio_*old_progress) {
           restore();
+          reportLocalDiagnostics(active_reported_goal_,false,"[LOCAL] Optional replacement vetoed");
           reportDiagnostic(active_reported_goal_,GoalStatus::TRAJECTORY_READY,
               "[REPLAN] KEEP_ACTIVE; optional candidate would reduce forward progress.");
           return true;
         }
       }
     }
-    have_new_target_ = false;
+    if(plan_and_refine_success) have_new_target_ = false;
 
     cout << "refine_success=" << plan_and_refine_success << endl;
 
