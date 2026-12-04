@@ -870,6 +870,17 @@ namespace ego_planner
         }
       }
 
+
+      const char *candidate_reason="validation failed";
+      if(!validateLocalCandidate(pos,local_target_pt,&candidate_reason)) {
+        local_planning_failure_=std::string("Final local candidate rejected: ")+candidate_reason;
+        note("[VALIDATION] "+local_planning_failure_);
+        if(retryWithoutTracking()) continue;
+        if(route_seed)
+          return reboundReplan(start_pt,start_vel,start_acc,local_target_pt,local_target_vel,
+                              true,flag_randomPolyTraj,false,knot_scale,hot_start);
+        return false;
+      }
       break;
     }
 
@@ -919,13 +930,6 @@ namespace ego_planner
     {
       local_planning_failure_ = "Final local spline did not retain the exact start boundary.";
       note("[KINEMATICS] Final local P/V/A continuity check failed.");
-      return false;
-    }
-    const char *final_reason="validation failed";
-    if (!validateLocalCandidate(pos, local_target_pt, &final_reason))
-    {
-      local_planning_failure_=std::string("Final local candidate rejected: ")+final_reason;
-      note("[VALIDATION] "+local_planning_failure_);
       return false;
     }
     // Intermediate waypoint proximity is not an acceptance constraint.
@@ -1952,7 +1956,12 @@ namespace ego_planner
     const bool refit_valid=validate(traj);
     local_diagnostics_.push_back("[REFIT] "+localFeasibilityDetails(traj)+
         (refit_valid ? "; full validation PASS" : std::string("; rejected: ")+reason));
-    if (refit_valid && local_skip_feasible_refinement_) {
+
+    // The local QP models component dynamics, not moving agents. Do not
+    // bypass the established swarm optimization path when peers are active.
+    const bool single_vehicle=std::none_of(swarm_trajs_buf_.begin(),swarm_trajs_buf_.end(),
+        [&](const auto &other){return other.drone_id>=0 && other.drone_id!=pp_.drone_id;});
+    if (refit_valid && local_skip_feasible_refinement_ && single_vehicle) {
       optimal_control_points=ctrl_pts;
       local_diagnostics_.push_back("[REFIT] Accepted uniform refit; skipped L-BFGS.");
       return true;
@@ -1966,7 +1975,7 @@ namespace ego_planner
           (valid ? "; full validation PASS" : std::string("; rejected: ")+reason));
       if(valid) return true;
     }
-    if(refit_valid) {
+    if(refit_valid && single_vehicle) {
       optimal_control_points=ctrl_pts;
       local_diagnostics_.push_back("[REFINE] Restored validated refit.");
       return true;
@@ -1974,7 +1983,7 @@ namespace ego_planner
     if(!success || optimal_control_points.rows()!=3 ||
        optimal_control_points.cols()!=ctrl_pts.cols() || !optimal_control_points.allFinite())
       optimal_control_points=ctrl_pts;
-    if(local_qp_repair_enabled_ && !grid_map_->searchCanceled()) {
+    if(local_qp_repair_enabled_ && single_vehicle && !grid_map_->searchCanceled()) {
       auto repaired=optimal_control_points;
       const auto deadline=std::chrono::steady_clock::now()+
           std::chrono::duration_cast<std::chrono::steady_clock::duration>(

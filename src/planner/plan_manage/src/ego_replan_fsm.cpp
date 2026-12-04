@@ -1996,6 +1996,9 @@ namespace ego_planner
       return false;
     for(const auto &other:manager.swarm_trajs_buf_)
       if(other.drone_id>=0 && other.drone_id!=manager.pp_.drone_id) return false;
+    const Eigen::Vector3d expected=old.position_traj_.evaluateDeBoorT(elapsed);
+    if(!expected.allFinite() || !odom_pos_.allFinite() ||
+       (expected-odom_pos_).norm()>progress_tracking_error_limit_) return false;
     const char *reason="validation failure";
     return manager.validateHandoffWindow(old,elapsed,old.duration_,handoff_validation_budget_ms_,&reason);
   }
