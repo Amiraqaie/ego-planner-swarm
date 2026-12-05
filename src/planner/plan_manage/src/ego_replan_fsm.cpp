@@ -2020,6 +2020,8 @@ namespace ego_planner
   {
     auto &route=planner_manager_->global_data_;
     if(!route.hasSmoothReference() || !from.allFinite() || !to.allFinite()) return 0;
+    if (route.usesFallbackReference())
+      return (local_target_pt_ - from).norm() - (local_target_pt_ - to).norm();
     const double begin=std::max(0.0,route.local_reference_start_-replan_progress_horizon_*2);
     const double end=std::min(route.global_duration_,route.local_reference_end_+replan_progress_horizon_);
     if(!std::isfinite(begin) || !std::isfinite(end) || end<=begin) return 0;
@@ -3157,7 +3159,7 @@ namespace ego_planner
     {
       local_target_vel_ = Eigen::Vector3d::Zero();
     }
-    else if (route.conservative_global_reference_)
+    else if (route.usesFallbackReference())
     {
       local_target_vel_.setZero();
     }

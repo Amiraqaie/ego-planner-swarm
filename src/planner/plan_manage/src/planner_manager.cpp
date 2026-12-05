@@ -642,11 +642,11 @@ namespace ego_planner
 
     // 将轨迹变为B样条轨迹
     global_data_.local_knot_reference_times_.clear();
-    const bool use_global_seed = allow_global_reference && local_use_global_geometry_seed_ &&
-        !global_data_.conservative_global_reference_;
+    const bool target_only = global_data_.usesFallbackReference();
+    const bool use_global_seed = allow_global_reference && local_use_global_geometry_seed_ && !target_only;
     const bool route_seed = use_global_seed && polynomial_seed && sampleGridRoute(start_pt, local_target_pt, point_set);
-    if (global_data_.conservative_global_reference_)
-      note("Conservative global reference supplies the local target only; using independent local initialization.");
+    if (target_only)
+      note("Global fallback supplies the local target only; using independent local initialization.");
     if (use_global_seed && polynomial_seed && !route_seed && global_data_.hasSmoothReference())
       note("Global reference subsection could not seed local spline; using original polynomial initialization.");
     if (flag_randomPolyTraj && polynomial_seed)
@@ -693,7 +693,7 @@ namespace ego_planner
 
     // Soft short-horizon forward displacement objective; not a minimum speed.
     Eigen::Vector3d forward=Eigen::Vector3d::Zero();
-    if (local_astar_seed || global_data_.conservative_global_reference_)
+    if (local_astar_seed || target_only)
       forward = local_target_pt - start_pt;
     else if(global_data_.hasSmoothReference()) {
       // Spatial look-ahead: even a reference with a slow time profile should
@@ -730,8 +730,8 @@ namespace ego_planner
     {
       if (local_astar_seed)
         tracking_reason = "independent local A* retry";
-      else if (global_data_.conservative_global_reference_)
-        tracking_reason = "conservative global reference";
+      else if (target_only)
+        tracking_reason = "global fallback supplies the local target only";
       else if (!global_data_.hasSmoothReference())
         tracking_reason = global_data_.hasGridRoute()
             ? (global_data_.usesSimplifiedReference() ? "simplified A* reference" : "raw A* reference")
@@ -1270,12 +1270,13 @@ namespace ego_planner
   }
 
   bool EGOPlannerManager::optimizeGlobalSpline(GridMap &map, GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
-                                               const vector<Eigen::Vector3d> &derivatives, bool dense_seed,
+                                               const vector<Eigen::Vector3d> &derivatives, GlobalTrajData::SplineFit fit,
                                                std::chrono::steady_clock::time_point deadline, std::string &failure)
   {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     const bool adaptive = global_spline_adaptive_enabled_;
+    const bool dense_seed = fit == GlobalTrajData::SplineFit::AdaptiveFallback;
     const auto logger = rclcpp::get_logger("ego_planner.global_spline");
     const auto reject = [&](const char *reason) {
       failure = reason;
@@ -1441,7 +1442,7 @@ namespace ego_planner
         return reject("invalid spline samples for waypoint progress");
       route.via_time_ = *closest;
     }
-    route.setGlobalSpline(spline);
+    route.setGlobalSpline(spline, fit);
     global_optimizer_->logCostBreakdown("global", spline,
         std::chrono::duration<double, std::milli>(Clock::now() - start).count(), rebound_collision);
     return true;
@@ -1545,8 +1546,7 @@ namespace ego_planner
       }
       route.via_time_ = *closest;
     }
-    route.setGlobalSpline(spline);
-    route.conservative_global_reference_ = true;
+    route.setGlobalSpline(spline, GlobalTrajData::SplineFit::ConservativeFallback);
     RCLCPP_INFO(rclcpp::get_logger("ego_planner.global_spline"),
                 "Conservative global B-spline accepted: edges=%zu controls=%zu duration=%.3fs",
                 points.size() - 1, controls.size(), duration);
@@ -1569,7 +1569,7 @@ namespace ego_planner
     const auto first_deadline = retry ? std::min(optimization_deadline, start + budget / 2) :
                                         optimization_deadline;
     const auto note = [&](const std::string &detail) { global_diagnostics_.push_back(detail); };
-    if (optimizeGlobalSpline(map, route, seed, derivatives, false, first_deadline, failure))
+    if (optimizeGlobalSpline(map, route, seed, derivatives, GlobalTrajData::SplineFit::Primary, first_deadline, failure))
     {
       note("Primary optimized global B-spline accepted on planning snapshot.");
       return true;
@@ -1578,7 +1578,8 @@ namespace ego_planner
     if (retry && Clock::now() < optimization_deadline)
     {
       note("Fallback G1: adaptive optimization on raw route.");
-      if (optimizeGlobalSpline(map, route, raw, derivatives, true, optimization_deadline, failure))
+      if (optimizeGlobalSpline(map, route, raw, derivatives, GlobalTrajData::SplineFit::AdaptiveFallback,
+                               optimization_deadline, failure))
       {
         note("Fallback G1 succeeded: adaptive global B-spline.");
         return true;

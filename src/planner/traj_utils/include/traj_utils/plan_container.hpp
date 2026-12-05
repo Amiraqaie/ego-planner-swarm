@@ -25,12 +25,18 @@ namespace ego_planner
     std::optional<UniformBspline> global_spline_, global_velocity_, global_acceleration_;
     std::optional<Eigen::Vector3d> via_waypoint_;
     double via_time_ = 0.0;
-    bool conservative_global_reference_ = false;
+    enum class SplineFit { Primary, AdaptiveFallback, ConservativeFallback };
+    SplineFit spline_fit_ = SplineFit::Primary;
     bool hasSmoothReference() const { return global_spline_.has_value(); }
+    bool usesFallbackReference() const
+    {
+      return hasSmoothReference() && spline_fit_ != SplineFit::Primary;
+    }
 
-    void setGlobalSpline(const UniformBspline &spline)
+    void setGlobalSpline(const UniformBspline &spline, SplineFit fit)
     {
       global_spline_ = spline;
+      spline_fit_ = fit;
       global_velocity_ = global_spline_->getDerivative();
       global_acceleration_ = global_velocity_->getDerivative();
       const double duration = global_spline_->getTimeSum();
@@ -125,7 +131,7 @@ namespace ego_planner
       global_acceleration_.reset();
       via_waypoint_.reset();
       via_time_ = 0.0;
-      conservative_global_reference_ = false;
+      spline_fit_ = SplineFit::Primary;
 
       local_traj_.clear();
       local_start_time_ = -1;

@@ -122,7 +122,7 @@ namespace ego_planner
     bool validateGlobalSpline(GridMap &map, UniformBspline &spline, double begin, double end,
                               std::chrono::steady_clock::time_point deadline, const char **reason = nullptr);
     bool optimizeGlobalSpline(GridMap &map, GlobalTrajData &route, const vector<Eigen::Vector3d> &points,
-                              const vector<Eigen::Vector3d> &derivatives, bool dense_seed,
+                              const vector<Eigen::Vector3d> &derivatives, GlobalTrajData::SplineFit fit,
                               std::chrono::steady_clock::time_point deadline, std::string &failure);
     bool fitGlobalSeeds(GridMap &map, GlobalTrajData &route, const vector<Eigen::Vector3d> &seed,
                         const vector<double> &seed_times, const vector<Eigen::Vector3d> &derivatives,
