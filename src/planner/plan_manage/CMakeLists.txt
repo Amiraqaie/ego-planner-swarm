@@ -55,6 +55,9 @@ if(BUILD_TESTING)
   add_executable(local_qp_repair_test test/test_local_qp_repair.cpp)
   target_include_directories(local_qp_repair_test PRIVATE include)
   add_test(NAME local_qp_repair COMMAND local_qp_repair_test)
+  add_executable(trajectory_quality_test test/test_trajectory_quality.cpp)
+  ament_target_dependencies(trajectory_quality_test bspline_opt)
+  add_test(NAME trajectory_quality COMMAND trajectory_quality_test)
 endif()
 
 include_directories(

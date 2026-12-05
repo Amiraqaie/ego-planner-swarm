@@ -743,6 +743,14 @@ namespace ego_planner
       else
         tracking_reason = "spline subsection unavailable or blocked in the current map";
     }
+    // Quality guide is independent of the tracking enable switch. Never
+    // use a previous potentially looping timed seed as a directional guide.
+    vector<Eigen::Vector3d> quality_guide;
+    if(local_astar_seed || route_seed) quality_guide=point_set;
+    else if(!target_only && !tracking_reference.empty()) quality_guide=tracking_reference;
+    else if(!target_only && global_data_.local_traj_.empty())
+      sampleTrackingReference(quality_guide);
+    const bool quality_directional=quality_guide.size()>=2;
     bspline_optimizer_->setGlobalTrackingReference(std::move(tracking_reference));
     RCLCPP_DEBUG(tracking_logger, "Global tracking %s (%s)",
         bspline_optimizer_->hasGlobalTrackingReference() ? "active" : "inactive", tracking_reason);
@@ -905,6 +913,30 @@ namespace ego_planner
         return retryWithLocalAstar();
       }
       break;
+    }
+
+    // Baseline-first policy: the normal rebound/retime/refit/QP pipeline
+    // has already produced a validated candidate. The optional pass does
+    // not add an acceptance gate, change timing, or overwrite that candidate
+    // until the new controls pass the same safety checks.
+    std::string quality_diagnostic;
+    const bool single_vehicle=pp_.drone_id<=0 &&
+      std::none_of(swarm_trajs_buf_.begin(),swarm_trajs_buf_.end(),
+          [&](const auto &other){return other.drone_id>=0 && other.drone_id!=pp_.drone_id;});
+    if(single_vehicle && !grid_map_->searchCanceled()) {
+      bspline_optimizer_->improveTrajectoryQuality(pos,quality_guide,false,quality_directional,
+          std::chrono::steady_clock::time_point::max(),
+          [&](UniformBspline &candidate) {
+            const char *why="validation failed";
+            return validateLocalCandidate(candidate,local_target_pt,&why);
+          },quality_diagnostic);
+    } else {
+      quality_diagnostic=bspline_optimizer_->describeTrajectoryQuality(pos,quality_guide,false,quality_directional);
+      if(!quality_diagnostic.empty()) quality_diagnostic+="; KEEP_ORIGINAL (swarm/cancellation)";
+    }
+    if(!quality_diagnostic.empty()) {
+      note("[QUALITY/LOCAL] "+quality_diagnostic);
+      RCLCPP_INFO(rclcpp::get_logger("ego_planner.quality"),"%s",quality_diagnostic.c_str());
     }
 
     if (bspline_optimizer_->hasGlobalTrackingReference())
@@ -1433,6 +1465,23 @@ namespace ego_planner
     const char *reason = nullptr;
     if (!validateGlobalSpline(map, spline, 0.0, spline.getTimeSum(), deadline, &reason))
       return reject(reason);
+    // Retain the already valid primary/adaptive global spline on every
+    // quality failure. Leave time for original waypoint bookkeeping.
+    std::string quality_diagnostic;
+    global_optimizer_->improveTrajectoryQuality(spline,points,true,true,
+        deadline-std::chrono::milliseconds(10),
+        [&](UniformBspline &candidate) {
+          candidate.setPhysicalLimits(pp_.max_vel_,pp_.max_acc_,pp_.feasibility_tolerance_);
+          double candidate_ratio;
+          const char *why="quality validation failed";
+          return candidate.checkFeasibility(candidate_ratio,false) &&
+              validateGlobalSpline(map,candidate,0.,candidate.getTimeSum(),deadline-std::chrono::milliseconds(5),&why) &&
+              (!route.via_waypoint_ || closestWaypointTime(candidate,*route.via_waypoint_).has_value());
+        },quality_diagnostic);
+    if(!quality_diagnostic.empty()) {
+      global_diagnostics_.push_back("[QUALITY/GLOBAL] "+quality_diagnostic);
+      RCLCPP_INFO(logger,"[QUALITY/GLOBAL] %s",quality_diagnostic.c_str());
+    }
     if (route.via_waypoint_)
     {
       // A safe reference may cut a corner. Retain the closest reference
@@ -1546,6 +1595,11 @@ namespace ego_planner
       }
       route.via_time_ = *closest;
     }
+    // Conservative fallback intentionally stops at edge junctions. Report
+    // its quality but preserve its collision-safe edge construction.
+    const std::string quality_diagnostic=global_optimizer_->describeTrajectoryQuality(spline,points,true,true);
+    if(!quality_diagnostic.empty())
+      global_diagnostics_.push_back("[QUALITY/GLOBAL/FALLBACK] "+quality_diagnostic+"; intentional edge-junction stops retained");
     route.setGlobalSpline(spline, GlobalTrajData::SplineFit::ConservativeFallback);
     RCLCPP_INFO(rclcpp::get_logger("ego_planner.global_spline"),
                 "Conservative global B-spline accepted: edges=%zu controls=%zu duration=%.3fs",
