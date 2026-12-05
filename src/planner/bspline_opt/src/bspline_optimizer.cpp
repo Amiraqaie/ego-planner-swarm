@@ -31,6 +31,27 @@ namespace ego_planner
         !std::isfinite(global_tracking_tolerance_) || global_tracking_tolerance_ < 0.0)
       throw std::invalid_argument("Global tracking weight and tolerance must be finite and nonnegative");
 
+    const auto load_quality = [&](const std::string &prefix, quality::Settings &q) {
+      q.enabled=parameter((prefix+"enabled").c_str(),true);
+      q.diagnostics=parameter((prefix+"diagnostics").c_str(),true);
+      q.backtracking=parameter((prefix+"backtracking_weight").c_str(),1.0);
+      q.distribution=parameter((prefix+"distribution_weight").c_str(),0.5);
+      q.length=parameter((prefix+"length_weight").c_str(),0.1);
+      q.progress=parameter((prefix+"progress_weight").c_str(),1.0);
+      q.window=parameter((prefix+"progress_window").c_str(),2.0);
+      q.fraction=parameter((prefix+"progress_fraction").c_str(),0.6);
+      q.threshold=parameter((prefix+"retry_threshold").c_str(),0.03);
+      q.budget_ms=parameter((prefix+"budget_ms").c_str(),20.0);
+      for(double v:{q.backtracking,q.distribution,q.length,q.progress,q.threshold})
+        if(!std::isfinite(v)||v<0||v>100.) throw std::invalid_argument("Invalid trajectory quality weight/threshold");
+      if(!std::isfinite(q.window)||q.window<0.1||q.window>10.||
+         !std::isfinite(q.fraction)||q.fraction<0||q.fraction>1.||
+         !std::isfinite(q.budget_ms)||q.budget_ms<=0||q.budget_ms>100.)
+        throw std::invalid_argument("Invalid trajectory quality window/fraction/budget");
+    };
+    load_quality("optimization/local_quality_",local_quality_);
+    load_quality("optimization/global_quality_",global_quality_);
+
     parameter("optimization/order", 3);
     collision_check_fraction_ = parameter("planning/collision_check_fraction", 1.0);
     if (!std::isfinite(collision_check_fraction_) || collision_check_fraction_ <= 0.0 ||
@@ -1164,7 +1185,13 @@ namespace ego_planner
     for (auto i = order_ - 1; i < end_idx + 1; ++i)
     {
       Eigen::Vector3d x = (q.col(i - 1) + 4 * q.col(i) + q.col(i + 1)) / 6.0 - ref_pts_[i - 1];
-      Eigen::Vector3d v = (ref_pts_[i] - ref_pts_[i - 2]).normalized();
+      const Eigen::Vector3d tangent=ref_pts_[i]-ref_pts_[i-2];
+      if(tangent.squaredNorm()<1e-16) {
+        cost+=x.squaredNorm();
+        gradient.col(i-1)+=x/3.;gradient.col(i)+=4*x/3.;gradient.col(i+1)+=x/3.;
+        continue;
+      }
+      Eigen::Vector3d v = tangent.normalized();
 
       double xdotv = x.dot(v);
       Eigen::Vector3d xcrossv = x.cross(v);
@@ -1907,6 +1934,110 @@ namespace ego_planner
         smoothness / spans, rebound_collision, clearance, feasibility / spans, terminal);
   }
 
+  namespace {
+    quality::Guide makeQualityGuide(const std::vector<Eigen::Vector3d> &points,
+                                    UniformBspline &spline, bool directional)
+    {
+      quality::Guide guide;guide.directional=directional;
+      for(const auto &p:points) guide.append({p.x(),p.y(),p.z()});
+      if(guide.p.size()<2) {
+        guide=quality::Guide{};guide.directional=false;
+        const double t=spline.getTimeSum();
+        const int spans=static_cast<int>(spline.getControlPoint().cols())-3;
+        for(int i=0;i<=2*spans;++i) {
+          const Eigen::Vector3d p=spline.evaluateDeBoorT(t*i/(2*spans));
+          guide.append({p.x(),p.y(),p.z()});
+        }
+      }
+      return guide;
+    }
+    std::string qualityDetails(const quality::Metrics &m,const quality::Settings &w,bool directional)
+    {
+      if(!m.valid) return "quality unavailable";
+      return "score="+std::to_string(m.score(w))+"; defect="+std::to_string(m.defect(w))+
+          "; backward="+std::to_string(m.backward_m)+" m; length="+std::to_string(m.length_m)+
+          " m; length/ref="+std::to_string(m.length_ratio)+"; distribution="+std::to_string(m.distribution)+
+          "; progress cost="+std::to_string(m.progress)+"; min window="+std::to_string(m.min_window_m)+
+          " m; low-speed run="+std::to_string(m.max_stagnation_s)+" s; ordered guide="+(directional?"yes":"unavailable");
+    }
+  }
+
+  std::string BsplineOptimizer::describeTrajectoryQuality(UniformBspline &spline,
+      const std::vector<Eigen::Vector3d> &points,bool global,bool directional) const
+  {
+    const auto &w=global?global_quality_:local_quality_;
+    if(!w.diagnostics) return {};
+    const auto guide=makeQualityGuide(points,spline,directional);
+    const Eigen::MatrixXd q=spline.getControlPoint();
+    return qualityDetails(quality::evaluate(q.data(),static_cast<int>(q.cols()),
+        spline.getInterval(),guide,w,max_vel_),w,guide.directional);
+  }
+
+  double BsplineOptimizer::addQualityCost(const Eigen::MatrixXd &q,Eigen::MatrixXd &gradient) const
+  {
+    if(!active_quality_) return 0.;
+    const auto m=quality::evaluate(q.data(),static_cast<int>(q.cols()),bspline_interval_,
+        active_quality_guide_,*active_quality_,max_vel_,gradient.data());
+    return m.valid?m.score(*active_quality_):0.;
+  }
+
+  bool BsplineOptimizer::improveTrajectoryQuality(UniformBspline &spline,
+      const std::vector<Eigen::Vector3d> &points,bool global,bool directional,
+      std::chrono::steady_clock::time_point deadline,
+      const std::function<bool(UniformBspline &)> &validate,std::string &diagnostic)
+  {
+    using Clock=std::chrono::steady_clock;
+    const auto &w=global?global_quality_:local_quality_;
+    const Eigen::MatrixXd saved=spline.getControlPoint();
+    const double dt=spline.getInterval();
+    const auto guide=makeQualityGuide(points,spline,directional);
+    const auto before=quality::evaluate(saved.data(),static_cast<int>(saved.cols()),dt,guide,w,max_vel_);
+    diagnostic=w.diagnostics?qualityDetails(before,w,guide.directional):std::string{};
+    if(!w.enabled||!before.valid||before.defect(w)<w.threshold||saved.cols()<7||expired())
+      return false;
+    const auto until=std::min(deadline,Clock::now()+std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double,std::milli>(w.budget_ms)));
+    if(until<=Clock::now()) {if(w.diagnostics) diagnostic+="; KEEP_ORIGINAL (no quality budget)";return false;}
+    // Save optimizer state, including collision guide points and reference
+    // samples. The caller's feasible spline is not modified during the solve.
+    const auto saved_deadline=deadline_;
+    const auto saved_points=cps_;
+    const auto saved_ref=ref_pts_;
+    const auto saved_interval=bspline_interval_;
+    const auto saved_force=force_stop_type_;
+    deadline_=std::min(deadline_,until);
+    active_quality_=&w;active_quality_guide_=guide;
+    ref_pts_.clear();
+    const int spans=static_cast<int>(saved.cols())-3;
+    for(int i=0;i<=spans;++i) ref_pts_.push_back(spline.evaluateDeBoorT(dt*i));
+    Eigen::MatrixXd q;
+    bool solved=false;
+    try {solved=BsplineOptimizeTrajRefine(saved,dt,q);}
+    catch(const std::exception &) {solved=false;}
+    active_quality_=nullptr;active_quality_guide_=quality::Guide{};
+    deadline_=saved_deadline;cps_=saved_points;ref_pts_=saved_ref;
+    bspline_interval_=saved_interval;force_stop_type_=saved_force;
+    if(!solved||Clock::now()>=until||q.rows()!=3||q.cols()!=saved.cols()||!q.allFinite()||
+        !q.leftCols(3).isApprox(saved.leftCols(3),1e-10)||
+        !q.rightCols(3).isApprox(saved.rightCols(3),1e-10)) {
+      if(w.diagnostics) diagnostic+="; KEEP_ORIGINAL (quality solve failed, timed out or changed boundary)";
+      return false;
+    }
+    const auto after=quality::evaluate(q.data(),static_cast<int>(q.cols()),dt,guide,w,max_vel_);
+    if(!after.valid||after.score(w)+1e-6>=before.score(w)) {
+      if(w.diagnostics) diagnostic+="; KEEP_ORIGINAL (no quality improvement)";
+      return false;
+    }
+    UniformBspline candidate(q,3,dt);
+    if(!validate(candidate)||Clock::now()>=until) {
+      if(w.diagnostics) diagnostic+="; KEEP_ORIGINAL (quality candidate failed safety validation or deadline)";
+      return false;
+    }
+    spline=candidate;
+    if(w.diagnostics) diagnostic+="; IMPROVED -> "+qualityDetails(after,w,guide.directional);
+    return true;
+  }
+
   double BsplineOptimizer::addProgressCost(const Eigen::MatrixXd &q, Eigen::MatrixXd &gradient) const
   {
     if (progress_weight_<=0 || q.cols()<4 || bspline_interval_<=0) return 0.0;
@@ -1969,6 +2100,7 @@ namespace ego_planner
       f_combine += f_tracking;
     }
     f_combine += addProgressCost(cps_.points, grad_3D);
+    f_combine += addQualityCost(cps_.points, grad_3D);
     memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
   }
 
@@ -2006,6 +2138,7 @@ namespace ego_planner
       f_combine += f_tracking;
     }
     f_combine += addProgressCost(cps_.points, grad_3D);
+    f_combine += addQualityCost(cps_.points, grad_3D);
     memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
   }
 

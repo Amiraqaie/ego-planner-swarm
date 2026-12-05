@@ -1,3 +1,5 @@
+#include <functional>
+#include <bspline_opt/trajectory_quality.h>
 #ifndef _BSPLINE_OPTIMIZER_H_
 #define _BSPLINE_OPTIMIZER_H_
 
@@ -114,6 +116,16 @@ namespace ego_planner
       progress_direction_=direction; progress_target_=target; progress_horizon_=horizon; progress_weight_=weight;
     }
 
+    // Optional quality-only refinement of an already validated uniform spline.
+    // The original candidate is retained unless the replacement improves the
+    // fixed score and passes the caller's existing safety checks.
+    bool improveTrajectoryQuality(UniformBspline &spline,
+        const std::vector<Eigen::Vector3d> &guide, bool global, bool directional,
+        std::chrono::steady_clock::time_point deadline,
+        const std::function<bool(UniformBspline &)> &validate, std::string &diagnostic);
+    std::string describeTrajectoryQuality(UniformBspline &spline,
+        const std::vector<Eigen::Vector3d> &guide, bool global, bool directional) const;
+
     void optimize();
 
     ControlPoints getControlPoints() { return cps_; };
@@ -165,6 +177,10 @@ namespace ego_planner
       return (grid_map_ && grid_map_->searchCanceled()) ||
              std::chrono::steady_clock::now() >= deadline_;
     }
+    quality::Settings local_quality_, global_quality_;
+    const quality::Settings *active_quality_=nullptr;
+    quality::Guide active_quality_guide_;
+    double addQualityCost(const Eigen::MatrixXd &q, Eigen::MatrixXd &gradient) const;
     bool fixed_end_ = false;
     std::chrono::steady_clock::time_point deadline_ = std::chrono::steady_clock::time_point::max();
     GridMap::Ptr grid_map_;
