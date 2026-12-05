@@ -25,6 +25,7 @@ namespace ego_planner
     std::optional<UniformBspline> global_spline_, global_velocity_, global_acceleration_;
     std::optional<Eigen::Vector3d> via_waypoint_;
     double via_time_ = 0.0;
+    bool conservative_global_reference_ = false;
     bool hasSmoothReference() const { return global_spline_.has_value(); }
 
     void setGlobalSpline(const UniformBspline &spline)
@@ -124,6 +125,7 @@ namespace ego_planner
       global_acceleration_.reset();
       via_waypoint_.reset();
       via_time_ = 0.0;
+      conservative_global_reference_ = false;
 
       local_traj_.clear();
       local_start_time_ = -1;

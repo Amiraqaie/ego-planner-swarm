@@ -126,6 +126,7 @@ namespace ego_planner
     local_skip_feasible_refinement_ = node->declare_parameter("manager/local_skip_feasible_refinement", true);
     local_qp_repair_enabled_ = node->declare_parameter("manager/local_qp_repair_enabled", true);
     local_adaptive_knot_enabled_ = node->declare_parameter("manager/local_adaptive_knot_enabled", true);
+    local_use_global_geometry_seed_ = node->declare_parameter("manager/local_use_global_geometry_seed", true);
     local_preserve_global_timing_ = node->declare_parameter("manager/local_preserve_global_timing", true);
     local_preserve_previous_timing_ = node->declare_parameter("manager/local_preserve_previous_timing", true);
     local_adaptive_start_enabled_ = node->declare_parameter("manager/local_adaptive_start_enabled", true);
@@ -597,8 +598,12 @@ namespace ego_planner
 
     // 将轨迹变为B样条轨迹
     global_data_.local_knot_reference_times_.clear();
-    const bool route_seed = allow_route_seed && polynomial_seed && sampleGridRoute(start_pt, local_target_pt, point_set);
-    if (allow_route_seed && polynomial_seed && !route_seed && global_data_.hasSmoothReference())
+    const bool use_global_seed = allow_route_seed && local_use_global_geometry_seed_ &&
+        !global_data_.conservative_global_reference_;
+    const bool route_seed = use_global_seed && polynomial_seed && sampleGridRoute(start_pt, local_target_pt, point_set);
+    if (global_data_.conservative_global_reference_)
+      note("Conservative global reference supplies the local target only; using independent local initialization.");
+    if (use_global_seed && polynomial_seed && !route_seed && global_data_.hasSmoothReference())
       note("Global reference subsection could not seed local spline; using original polynomial initialization.");
     if (flag_randomPolyTraj && polynomial_seed)
       note(route_seed ? "Random polynomial requested, but global geometry supplied the seed." :
@@ -644,7 +649,9 @@ namespace ego_planner
 
     // Soft short-horizon forward displacement objective; not a minimum speed.
     Eigen::Vector3d forward=Eigen::Vector3d::Zero();
-    if(global_data_.hasSmoothReference()) {
+    if (global_data_.conservative_global_reference_)
+      forward = local_target_pt - start_pt;
+    else if(global_data_.hasSmoothReference()) {
       // Spatial look-ahead: even a reference with a slow time profile should
       // not prescribe a near-zero progress target. Limit the look-ahead to
       // the current ordered local reference and use its chord at bends.
@@ -677,7 +684,9 @@ namespace ego_planner
     vector<Eigen::Vector3d> tracking_reference;
     if (bspline_optimizer_->globalTrackingEnabled())
     {
-      if (!global_data_.hasSmoothReference())
+      if (global_data_.conservative_global_reference_)
+        tracking_reason = "conservative global reference";
+      else if (!global_data_.hasSmoothReference())
         tracking_reason = global_data_.hasGridRoute()
             ? (global_data_.usesSimplifiedReference() ? "simplified A* reference" : "raw A* reference")
             : "no validated global spline";
@@ -1521,6 +1530,7 @@ namespace ego_planner
       route.via_time_ = *closest;
     }
     route.setGlobalSpline(spline);
+    route.conservative_global_reference_ = true;
     RCLCPP_INFO(rclcpp::get_logger("ego_planner.global_spline"),
                 "Conservative global B-spline accepted: edges=%zu controls=%zu duration=%.3fs",
                 points.size() - 1, controls.size(), duration);

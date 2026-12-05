@@ -98,6 +98,7 @@ namespace ego_planner
     double local_progress_horizon_ = 2.0, local_progress_weight_ = 1.0, local_progress_fraction_ = 0.6;
     bool local_skip_feasible_refinement_ = true, local_qp_repair_enabled_ = true;
     bool local_adaptive_knot_enabled_ = true, local_preserve_global_timing_ = true;
+    bool local_use_global_geometry_seed_ = true;
     bool local_preserve_previous_timing_ = true, local_adaptive_start_enabled_ = true;
     double local_max_knot_interval_ = 0.65, local_endpoint_tolerance_ = 0.25;
     double local_validation_budget_ms_ = 30.0, local_qp_budget_ms_ = 20.0;

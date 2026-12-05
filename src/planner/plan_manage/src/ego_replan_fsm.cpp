@@ -3157,6 +3157,10 @@ namespace ego_planner
     {
       local_target_vel_ = Eigen::Vector3d::Zero();
     }
+    else if (route.conservative_global_reference_)
+    {
+      local_target_vel_.setZero();
+    }
     else
     {
       local_target_vel_ = route.referenceVelocity(std::min(t, route.global_duration_));

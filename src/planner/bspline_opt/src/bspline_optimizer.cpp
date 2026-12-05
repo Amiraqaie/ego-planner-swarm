@@ -499,7 +499,7 @@ namespace ego_planner
   // 初始化控制点
   void BsplineOptimizer::beginReplan(const GlobalTrajData &reference, double interval)
   {
-    reference_ = reference.hasGridRoute() ? &reference : nullptr;
+    reference_ = reference.hasGridRoute() && !reference.conservative_global_reference_ ? &reference : nullptr;
     diagnostics_ = ReplanDiagnostics{};
     bspline_interval_ = interval;
   }
