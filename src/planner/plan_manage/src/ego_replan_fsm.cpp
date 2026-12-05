@@ -1041,7 +1041,7 @@ namespace ego_planner
       // Release a prepared outbound reference on measured arrival. Waiting
       // for the inbound spline to expire can leave the drone holding inside
       // the arrival radius for several seconds.
-      if (strict_route_active_ && request.via &&
+      if (strict_route_active_ && request.via && have_target_ &&
           (!have_odom_ || !latest_odom_received_ ||
            now - *latest_odom_received_ > std::chrono::milliseconds(500) ||
            !odom_pos_.allFinite() ||
