@@ -405,7 +405,7 @@ namespace ego_planner
 
   bool EGOPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
                                         Eigen::Vector3d start_acc, Eigen::Vector3d local_target_pt,
-                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_route_seed, double knot_scale, bool hot_start, double previous_seed_elapsed)
+                                        Eigen::Vector3d local_target_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_global_reference, double knot_scale, bool hot_start, double previous_seed_elapsed)
   {
     bspline_optimizer_->setGlobalTrackingReference({});
     static int count = 0;
@@ -423,6 +423,15 @@ namespace ego_planner
       return false;
     }
 
+    const bool local_astar_seed = !allow_global_reference;
+    const auto retryWithLocalAstar = [&]() {
+      if (local_astar_seed || grid_map_->searchCanceled())
+        return false;
+      note("Retrying independently with a new local A* seed and global tracking disabled.");
+      return reboundReplan(start_pt, start_vel, start_acc, local_target_pt, Eigen::Vector3d::Zero(),
+                           true, false, false, knot_scale, hot_start);
+    };
+
     bspline_optimizer_->setLocalTargetPt(local_target_pt);
 
     rclcpp::Time t_start = rclcpp::Clock().now();
@@ -437,7 +446,42 @@ namespace ego_planner
     static bool flag_first_call = true, flag_force_polynomial = false;
     bool flag_regenerate = false;
     bool polynomial_seed = false;
-    do
+    if (local_astar_seed)
+    {
+      vector<Eigen::Vector3d> path;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+      if (!grid_map_->searchLocalPath(start_pt, local_target_pt, path, deadline) || path.size() < 2)
+      {
+        local_planning_failure_ = "Local A* could not connect the current start and local target.";
+        note(local_planning_failure_);
+        return false;
+      }
+
+      vector<double> arc{0.0};
+      for (size_t i = 1; i < path.size(); ++i)
+        arc.push_back(arc.back() + (path[i] - path[i - 1]).norm());
+      const double length = arc.back();
+      if (!std::isfinite(length) || length <= 0.0)
+        return false;
+      const int spans = static_cast<int>(std::clamp(std::ceil(length / pp_.ctrl_pt_dist),
+                                                  6.0, static_cast<double>(local_max_spans_)));
+      const double duration = 1.5 * length / pp_.max_vel_;
+      ts = duration / spans;
+      point_set.push_back(start_pt);
+      size_t edge = 1;
+      for (int i = 1; i < spans; ++i)
+      {
+        const double distance = length * i / spans;
+        while (edge + 1 < arc.size() && arc[edge] <= distance)
+          ++edge;
+        const double fraction = (distance - arc[edge - 1]) / (arc[edge] - arc[edge - 1]);
+        point_set.push_back(path[edge - 1] + fraction * (path[edge] - path[edge - 1]));
+      }
+      point_set.push_back(local_target_pt);
+      start_end_derivatives = {start_vel, local_target_vel, start_acc, Eigen::Vector3d::Zero()};
+      note("Local A* supplied an independent B-spline seed.");
+    }
+    else do
     {
       point_set.clear();
       start_end_derivatives.clear();
@@ -598,7 +642,7 @@ namespace ego_planner
 
     // 将轨迹变为B样条轨迹
     global_data_.local_knot_reference_times_.clear();
-    const bool use_global_seed = allow_route_seed && local_use_global_geometry_seed_ &&
+    const bool use_global_seed = allow_global_reference && local_use_global_geometry_seed_ &&
         !global_data_.conservative_global_reference_;
     const bool route_seed = use_global_seed && polynomial_seed && sampleGridRoute(start_pt, local_target_pt, point_set);
     if (global_data_.conservative_global_reference_)
@@ -639,7 +683,7 @@ namespace ego_planner
         !std::isfinite(ts) || ts <= 0.0)
     {
       local_planning_failure_ = "Invalid local B-spline parameterization.";
-      return false;
+      return retryWithLocalAstar();
     }
     // QR parameterization is least squares. Impose exact start P,V,A
     // before rebound; L-BFGS excludes these three controls.
@@ -649,7 +693,7 @@ namespace ego_planner
 
     // Soft short-horizon forward displacement objective; not a minimum speed.
     Eigen::Vector3d forward=Eigen::Vector3d::Zero();
-    if (global_data_.conservative_global_reference_)
+    if (local_astar_seed || global_data_.conservative_global_reference_)
       forward = local_target_pt - start_pt;
     else if(global_data_.hasSmoothReference()) {
       // Spatial look-ahead: even a reference with a slow time profile should
@@ -684,7 +728,9 @@ namespace ego_planner
     vector<Eigen::Vector3d> tracking_reference;
     if (bspline_optimizer_->globalTrackingEnabled())
     {
-      if (global_data_.conservative_global_reference_)
+      if (local_astar_seed)
+        tracking_reason = "independent local A* retry";
+      else if (global_data_.conservative_global_reference_)
         tracking_reason = "conservative global reference";
       else if (!global_data_.hasSmoothReference())
         tracking_reason = global_data_.hasGridRoute()
@@ -703,26 +749,13 @@ namespace ego_planner
 
     if (bspline_optimizer_->globalTrackingEnabled() && !bspline_optimizer_->hasGlobalTrackingReference())
       note(std::string("Global tracking unavailable: ") + tracking_reason + "; optimizing without tracking.");
-    Eigen::MatrixXd original_control_points;
-    if (bspline_optimizer_->hasGlobalTrackingReference())
-      original_control_points = ctrl_pts;
-    const double original_ts = ts;
-    const auto retryWithoutTracking = [&]() {
-      if (!bspline_optimizer_->hasGlobalTrackingReference())
-        return false;
-      bspline_optimizer_->setGlobalTrackingReference({});
-      ctrl_pts = original_control_points;
-      ts = original_ts;
-      note("Retrying identical seed with global tracking cost disabled.");
-      RCLCPP_WARN(tracking_logger, "Tracking attempt failed; retrying the same seed without tracking");
-      return true;
-    };
-
     UniformBspline pos;
     double rebound_collision = 0.0;
     while (true)
     {
       bspline_optimizer_->beginReplan(global_data_, ts);
+      if (local_astar_seed)
+        bspline_optimizer_->clearGuideReference();
       const auto segments = bspline_optimizer_->initControlPoints(ctrl_pts, true);
       // 计算时间差并更新时间
       auto now = rclcpp::Clock().now();
@@ -795,18 +828,9 @@ namespace ego_planner
              "; local A* attempts=" + std::to_string(d.local_attempts) +
              ", failures=" + std::to_string(d.local_failures) +
              ", reused guides=" + std::to_string(d.reuse_successes) + ".");
-        if (retryWithoutTracking())
-          continue;
-        if (route_seed)
-        {
-          note("Global-geometry seed exhausted; retrying original polynomial seed.");
-          const bool success = reboundReplan(start_pt, start_vel, start_acc, local_target_pt,
-                                               local_target_vel, true, flag_randomPolyTraj, false, knot_scale, hot_start);
-          if (!success && guide_failed)
-            local_planning_failure_ = failure;
-          return success;
-        }
         local_planning_failure_ = failure;
+        if (!local_astar_seed)
+          return retryWithLocalAstar();
         continous_failures_count_++;
         return false;
       }
@@ -856,14 +880,8 @@ namespace ego_planner
         {
           local_planning_failure_ = "Local refinement or hard kinematic validation failed.";
           note("Local candidate rejected; refinement or final hard feasibility check failed.");
-          if (retryWithoutTracking())
-            continue;
-          if (route_seed)
-          {
-            note("Refinement fallback: retry original polynomial seed.");
-            return reboundReplan(start_pt, start_vel, start_acc, local_target_pt, local_target_vel,
-                                 true, flag_randomPolyTraj, false, knot_scale, hot_start);
-          }
+          if (!local_astar_seed)
+            return retryWithLocalAstar();
           printf("\033[34mThis refined trajectory hits obstacles. It doesn't matter if appeares occasionally. But if continously appearing, Increase parameter \"lambda_fitness\".\n\033[0m");
           continous_failures_count_++;
           return false;
@@ -884,11 +902,7 @@ namespace ego_planner
       if(!validateLocalCandidate(pos,local_target_pt,&candidate_reason)) {
         local_planning_failure_=std::string("Final local candidate rejected: ")+candidate_reason;
         note("[VALIDATION] "+local_planning_failure_);
-        if(retryWithoutTracking()) continue;
-        if(route_seed)
-          return reboundReplan(start_pt,start_vel,start_acc,local_target_pt,local_target_vel,
-                              true,flag_randomPolyTraj,false,knot_scale,hot_start);
-        return false;
+        return retryWithLocalAstar();
       }
       break;
     }
@@ -910,9 +924,11 @@ namespace ego_planner
     const double duration = pos.getTimeSum();
     const Eigen::Vector3d displacement = pos.evaluateDeBoorT(std::min(1.0, duration)) -
                                          pos.evaluateDeBoorT(0.0);
+    const char *seed_name = local_astar_seed ? "local A*" :
+        route_seed ? "global spline geometry" : polynomial_seed ? "original polynomial" : "previous spline";
     RCLCPP_INFO(rclcpp::get_logger("ego_planner.seed"),
         "Seed=%s duration=%.3fs first_second=%.3fm local_astar=%u reused_guides=%u",
-        route_seed ? (global_data_.hasSmoothReference() ? "global spline geometry" : "global route geometry") : (polynomial_seed ? "original polynomial" : "previous spline"),
+        seed_name,
         duration, displacement.norm(), diagnostics.local_attempts, diagnostics.reuse_successes);
     bspline_optimizer_->logCostBreakdown("local", pos, (t_init + t_opt + t_refine).seconds() * 1000.0, rebound_collision);
     // save planned results
@@ -927,7 +943,7 @@ namespace ego_planner
       local_planning_failure_ = "Final local spline failed hard kinematic validation.";
       note("[KINEMATICS] Final local rejection: " +
            localFeasibilityDetails(pos));
-      return false;
+      return retryWithLocalAstar();
     }
     note("[KINEMATICS] Final local validation: " + localFeasibilityDetails(pos));
     const Eigen::Vector3d actual_p = pos.evaluateDeBoorT(0.0);
@@ -939,7 +955,7 @@ namespace ego_planner
     {
       local_planning_failure_ = "Final local spline did not retain the exact start boundary.";
       note("[KINEMATICS] Final local P/V/A continuity check failed.");
-      return false;
+      return retryWithLocalAstar();
     }
     // Intermediate waypoint proximity is not an acceptance constraint.
     if (diagnostics.local_attempts > 0 || diagnostics.local_failures > 0)
@@ -948,7 +964,7 @@ namespace ego_planner
            ", reused guides=" + std::to_string(diagnostics.reuse_successes) + ".");
     if (!local_diagnostics_.empty())
       note(std::string("Local optimization accepted; final seed=") +
-           (route_seed ? "global geometry" : (polynomial_seed ? "original polynomial" : "previous spline")) +
+           seed_name +
            "; duration=" + std::to_string(duration) + " s (before handoff/publication).");
     local_planning_failure_.clear();
     updateTrajInfo(pos, rclcpp::Clock().now());
