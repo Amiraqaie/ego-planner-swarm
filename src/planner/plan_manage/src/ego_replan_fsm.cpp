@@ -1038,9 +1038,14 @@ namespace ego_planner
       if (now < next_handoff_attempt_ || exec_state_ == EMERGENCY_STOP)
         return;
       const auto request = *pending_global_goal_;
-      // A prepared outbound reference must never replace the inbound reference
-      // before the active route waypoint has completed with fresh odometry.
-      if (strict_route_active_ && request.via && have_target_)
+      // Release a prepared outbound reference on measured arrival. Waiting
+      // for the inbound spline to expire can leave the drone holding inside
+      // the arrival radius for several seconds.
+      if (strict_route_active_ && request.via &&
+          (!have_odom_ || !latest_odom_received_ ||
+           now - *latest_odom_received_ > std::chrono::milliseconds(500) ||
+           !odom_pos_.allFinite() ||
+           (odom_pos_ - *request.via).norm() > waypoint_passage_tolerance_))
         return;
       const char *reason = "route no longer valid";
       if (planner_manager_->validateGlobalReference(*prepared_continuation_, &reason))
