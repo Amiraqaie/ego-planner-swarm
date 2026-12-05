@@ -642,6 +642,12 @@ namespace ego_planner
 
   void EGOReplanFSM::deferContinuation(const GlobalRequest &request, const std::string &reason)
   {
+    if (strict_route_active_ && request.reported_goal && !have_target_ &&
+        exec_state_ == WAIT_TARGET && px4_offboard_.ready() && !local_cancel_->load())
+    {
+      waypoint_queue_.push_front(*request.reported_goal);
+      return;
+    }
     if (!request.reported_goal || !have_target_ || !active_reported_goal_ ||
         !px4_offboard_.ready() || local_cancel_->load())
     {
@@ -669,6 +675,8 @@ namespace ego_planner
     reportGoal(pending_global_goal_->reported_goal, GoalStatus::CANCELED, "Queued waypoint canceled.");
     pending_global_goal_.reset();
     prepared_continuation_.reset();
+    if (strict_route_active_ && have_target_)
+      displayGlobalReference();
     global_job_superseded_ = global_job_.valid();
     std::lock_guard<std::mutex> lock(goal_input_mutex_);
     if (global_cancel_)
@@ -1084,6 +1092,8 @@ namespace ego_planner
       const std::string failure = std::string(reason) + "; " + planner_manager_->localPlanningFailure();
       prepared_continuation_.reset();
       pending_global_goal_.reset();
+      if (strict_route_active_ && request.via && have_target_)
+        displayGlobalReference();
       if (request.continuous_replacement)
         fallbackReplacement(request, failure);
       else if (strict_route_active_ && request.via && exec_state_ == WAIT_TARGET)
@@ -1141,6 +1151,12 @@ namespace ego_planner
             prepared_continuation_ = std::move(result.route);
             next_handoff_attempt_ = std::chrono::steady_clock::now();
             handoff_attempts_ = 0;
+            if (strict_route_active_ && request.via)
+            {
+              reportGoal(request.reported_goal, GoalStatus::GLOBAL_READY,
+                         "Next leg is ready. Holding the waypoint gate until measured arrival.");
+              displayGlobalReference();
+            }
             return;
           }
         }
@@ -1203,16 +1219,23 @@ namespace ego_planner
         global_cancel_ = cancel;
       }
       map->setSearchCancellation(cancel);
+      // The active reference already covers the inbound leg. Fit the outbound
+      // leg independently so lookahead does not repeat the inbound search.
+      const bool outbound_only = strict_route_active_ && request.via && !request.reroute;
+      const Eigen::Vector3d global_start = outbound_only ? *request.via : odom_pos_;
+      Eigen::Vector3d global_velocity = odom_vel_;
+      if (outbound_only)
+        global_velocity.setZero();
       global_job_ = std::async(std::launch::async,
           [this, map = std::move(map), swarm = std::move(swarm), cancel,
-           start = odom_pos_, velocity = odom_vel_, request, use_astar = use_astar_global_]() mutable {
+           start = global_start, velocity = global_velocity, request, outbound_only, use_astar = use_astar_global_]() mutable {
             GlobalResult result;
             result.route = planner_manager_->buildGlobalReference(map, std::move(swarm), start, velocity,
-                request.goal, request.exact, use_astar, result.failure, [&] {
+                request.goal, request.exact, use_astar || outbound_only, result.failure, [&] {
                   if (!cancel->load())
                     reportGoal(request.reported_goal, GoalStatus::GLOBAL_FIT,
                                "Smoothing the route and checking obstacle clearance.");
-                }, request.via);
+                }, outbound_only ? std::nullopt : request.via);
             result.diagnostics = planner_manager_->globalDiagnostics();
             return result;
           });
@@ -1325,6 +1348,14 @@ namespace ego_planner
     for (double t = 0.0; t < reference.global_duration_; t += step_size_t)
       global_path.push_back(reference.referencePosition(t));
     global_path.push_back(end_pt_);
+    if (strict_route_active_ && prepared_continuation_ && pending_global_goal_ &&
+        pending_global_goal_->via && (*pending_global_goal_->via - end_pt_).norm() < 1e-6)
+    {
+      auto &outbound = *prepared_continuation_;
+      for (double t = step_size_t; t < outbound.global_duration_; t += step_size_t)
+        global_path.push_back(outbound.referencePosition(t));
+      global_path.push_back(outbound.referencePosition(outbound.global_duration_));
+    }
     visualization_->displayGlobalPathList(global_path, 0.1, 0);
   }
 
@@ -2352,7 +2383,7 @@ namespace ego_planner
           have_target_ = false;
           have_trigger_ = false;
           if (pending_global_goal_ && pending_global_goal_->via && !pending_global_goal_->reroute &&
-              !(strict_route_active_ && prepared_continuation_))
+              !strict_route_active_)
           {
             auto next = *pending_global_goal_;
             next.via.reset();
