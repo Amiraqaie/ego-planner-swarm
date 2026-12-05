@@ -181,6 +181,8 @@ namespace ego_planner
     std::deque<GoalPose> waypoint_queue_;
     bool defer_continuation_until_arrival_ = false;
     void deferContinuation(const GlobalRequest &request, const std::string &reason);
+    bool strict_route_waypoint_order_ = true;
+    bool strict_route_active_ = false;
     int max_pending_waypoints_ = 20;
     double min_waypoint_separation_ = 0.25;
     double waypoint_passage_tolerance_ = 0.45;

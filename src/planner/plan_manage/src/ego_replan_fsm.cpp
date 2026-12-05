@@ -107,6 +107,7 @@ namespace ego_planner
     planner_manager_.reset(new EGOPlannerManager);
 
     planner_manager_->initPlanModules(node_, visualization_);
+    strict_route_waypoint_order_ = node_->declare_parameter("fsm/strict_route_waypoint_order", true);
     min_waypoint_separation_ = node_->declare_parameter("fsm/min_waypoint_separation", 0.25);
     waypoint_passage_tolerance_ = node_->declare_parameter("fsm/waypoint_passage_tolerance", 0.45);
     waypoint_miss_progress_ = node_->declare_parameter("fsm/waypoint_miss_progress", 0.45);
@@ -532,6 +533,7 @@ namespace ego_planner
     if (goal)
     {
       clearWaypointQueue("Replaced by a newer primary goal.");
+      strict_route_active_ = strict_route_waypoint_order_ && !tail.empty();
       resetPassageTracking();
       reportGoal(waypoint_being_passed_, GoalStatus::CANCELED, "The active route was replaced by a new goal.");
       waypoint_being_passed_.reset();
@@ -926,6 +928,15 @@ namespace ego_planner
     if (stage == GoalStatus::REJECTED || stage == GoalStatus::CANCELED)
     {
       clearWaypointQueue("Mission ended before queued waypoint activation.");
+      if (strict_route_active_ && pending_global_goal_ && pending_global_goal_->via &&
+          !pending_global_goal_->reroute)
+      {
+        reportGoal(pending_global_goal_->reported_goal, GoalStatus::CANCELED,
+                   "Route stopped before the active waypoint was confirmed.");
+        pending_global_goal_.reset();
+        prepared_continuation_.reset();
+        global_job_superseded_ = global_job_.valid();
+      }
       reportGoal(waypoint_being_passed_, GoalStatus::CANCELED, "Mission ended.");
       waypoint_being_passed_.reset();
       planner_manager_->global_data_.via_waypoint_.reset();
@@ -1027,6 +1038,10 @@ namespace ego_planner
       if (now < next_handoff_attempt_ || exec_state_ == EMERGENCY_STOP)
         return;
       const auto request = *pending_global_goal_;
+      // A prepared outbound reference must never replace the inbound reference
+      // before the active route waypoint has completed with fresh odometry.
+      if (strict_route_active_ && request.via && have_target_)
+        return;
       const char *reason = "route no longer valid";
       if (planner_manager_->validateGlobalReference(*prepared_continuation_, &reason))
       {
@@ -1066,6 +1081,13 @@ namespace ego_planner
       pending_global_goal_.reset();
       if (request.continuous_replacement)
         fallbackReplacement(request, failure);
+      else if (strict_route_active_ && request.via && exec_state_ == WAIT_TARGET)
+      {
+        auto next = request;
+        next.via.reset();
+        next.restart = true;
+        requestGlobalReference(std::move(next));
+      }
       else
         deferContinuation(request, failure);
       return;
@@ -2295,10 +2317,10 @@ namespace ego_planner
             const double arrival_distance = fresh_odom && odom_pos_.allFinite() ?
                 (odom_pos_ - end_pt_).norm() : std::numeric_limits<double>::infinity();
             const double closest_distance = std::min(active_goal_min_distance_, arrival_distance);
-            const double completion_distance = more_waypoints ? closest_distance : arrival_distance;
+            const double completion_distance = more_waypoints && !strict_route_active_ ? closest_distance : arrival_distance;
             if (active_reported_goal_ && completion_distance > waypoint_passage_tolerance_)
             {
-              if (more_waypoints)
+              if (more_waypoints && !strict_route_active_)
               {
                 const std::string warning = missedWaypointDetail(closest_distance);
                 RCLCPP_WARN(node_->get_logger(), "%s", warning.c_str());
@@ -2316,7 +2338,7 @@ namespace ego_planner
                   final_arrival_wait_ = now;
                 if (std::chrono::duration<double>(now - *final_arrival_wait_).count() < final_arrival_timeout_)
                   goto force_return;
-                finishReportedGoal(GoalStatus::REJECTED, "Final trajectory ended, but odometry did not confirm arrival.");
+                finishReportedGoal(GoalStatus::REJECTED, "Trajectory ended, but odometry did not confirm arrival at the active waypoint.");
               }
             }
             else
@@ -2324,7 +2346,8 @@ namespace ego_planner
           }
           have_target_ = false;
           have_trigger_ = false;
-          if (pending_global_goal_ && pending_global_goal_->via && !pending_global_goal_->reroute)
+          if (pending_global_goal_ && pending_global_goal_->via && !pending_global_goal_->reroute &&
+              !(strict_route_active_ && prepared_continuation_))
           {
             auto next = *pending_global_goal_;
             next.via.reset();
