@@ -748,7 +748,7 @@ namespace ego_planner
     vector<Eigen::Vector3d> quality_guide;
     if(local_astar_seed || route_seed) quality_guide=point_set;
     else if(!target_only && !tracking_reference.empty()) quality_guide=tracking_reference;
-    else if(!target_only && global_data_.local_traj_.empty())
+    else if(!target_only && global_data_.hasSmoothReference() && global_data_.local_traj_.empty())
       sampleTrackingReference(quality_guide);
     const bool quality_directional=quality_guide.size()>=2;
     bspline_optimizer_->setGlobalTrackingReference(std::move(tracking_reference));

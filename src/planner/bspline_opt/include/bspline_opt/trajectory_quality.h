@@ -69,7 +69,7 @@ inline void accumulate(double*g,const Sample&s,const Vec&v) {
 inline Metrics evaluate(const double*q,int n,double dt,const Guide&guide,
                         const Settings&w,double vmax,double*g=nullptr) {
   Metrics m;
-  if(!q||n<7||!std::isfinite(dt)||dt<=0||!std::isfinite(vmax)||vmax<=0||
+  if(!q||n<7||n>4099||!std::isfinite(dt)||dt<=0||!std::isfinite(vmax)||vmax<=0||
      !std::isfinite(guide.length())||guide.length()<1e-6) return m;
   for(int i=0;i<3*n;++i) if(!std::isfinite(q[i])) return m;
   const int spans=n-3,M=2*spans;
@@ -100,10 +100,13 @@ inline Metrics evaluate(const double*q,int n,double dt,const Guide&guide,
       m.backward_m+=back;
       m.backtracking+=back*back/(M*scale*scale);
       if(back>0) edge_grad[k]=add(edge_grad[k],mul(dir[k],-2*w.backtracking*back/(M*scale*scale)));
-      // Taper progress demand at the start/end to avoid penalizing stops.
-      const double taper=std::min({1.,(k+1)*h/std::max(w.window,.1),(M-k)*h/std::max(w.window,.1)});
-      desired[k]=w.fraction*std::min(rl,vmax*h)*taper;
+
     }
+    // Taper progress demand at the start/end to avoid penalizing stops.
+    // Without an independent directional guide, use net displacement
+    // over the window instead of inventing a forward direction.
+    const double taper=std::min({1.,(k+1)*h/std::max(w.window,.1),(M-k)*h/std::max(w.window,.1)});
+    desired[k]=w.fraction*std::min(guide.directional?rl:step,vmax*h)*taper;
     prefix[k+1]=prefix[k]+signed_step[k];
     target_prefix[k+1]=target_prefix[k]+desired[k];
   }
@@ -133,13 +136,21 @@ inline Metrics evaluate(const double*q,int n,double dt,const Guide&guide,
   m.min_window_m=std::numeric_limits<double>::infinity();
   for(int a=0;a<windows;++a) {
     const int b=a+W;
-    const double progress=prefix[b]-prefix[a], target=target_prefix[b]-target_prefix[a];
+    const Vec displacement=sub(samples[b].p,samples[a].p);
+    const double magnitude=std::sqrt(dot(displacement,displacement)+eps*eps);
+    const double progress=guide.directional?prefix[b]-prefix[a]:magnitude-eps;
+    const double target=target_prefix[b]-target_prefix[a];
     const double den=std::max(W*scale,.05);
     const double error=std::max(0.,target-progress);
     m.min_window_m=std::min(m.min_window_m,progress);
     m.progress+=error*error/(windows*den*den);
     const double derivative=-2*w.progress*error/(windows*den*den);
-    gradient_prefix[a]+=derivative;gradient_prefix[b]-=derivative;
+    if(guide.directional) {
+      gradient_prefix[a]+=derivative;gradient_prefix[b]-=derivative;
+    } else {
+      const Vec v=mul(displacement,derivative/magnitude);
+      accumulate(g,samples[a],mul(v,-1.));accumulate(g,samples[b],v);
+    }
   }
   double window_grad=0.;
   for(int k=0;k<M;++k) {

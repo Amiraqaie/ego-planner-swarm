@@ -37,7 +37,16 @@ int main() {
   }
   guide.directional=false;
   auto d=eval(folded);
-  assert(d.valid && d.backtracking==0 && d.progress==0 && d.length_m>0);
+  assert(d.valid && d.backtracking==0 && d.progress>=0 && d.length_m>0);
+  assert(eval(clustered).progress>eval(regular).progress);
+  std::fill(gradient.begin(),gradient.end(),0.);
+  assert(eval(folded,gradient.data()).valid);
+  for(size_t i=9;i<folded.size()-9;++i) {
+    auto lo=folded,hi=folded; lo[i]-=1e-6; hi[i]+=1e-6;
+    const double numerical=(eval(hi).score(w)-eval(lo).score(w))/2e-6;
+    max_error=std::max(max_error,std::abs(numerical-gradient[i]));
+    assert(std::abs(numerical-gradient[i])<2e-5);
+  }
   assert(!evaluate(regular.data(),10,0.,guide,w,.3).valid);
   std::cout<<"gradient max error="<<max_error<<"; regular="<<a.score(w)
            <<"; folded="<<b.score(w)<<"; clustered="<<c.score(w)<<"\n";

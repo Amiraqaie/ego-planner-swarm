@@ -1944,6 +1944,7 @@ namespace ego_planner
         guide=quality::Guide{};guide.directional=false;
         const double t=spline.getTimeSum();
         const int spans=static_cast<int>(spline.getControlPoint().cols())-3;
+        if(spans<1||spans>4096||!std::isfinite(t)||t<=0.) return guide;
         for(int i=0;i<=2*spans;++i) {
           const Eigen::Vector3d p=spline.evaluateDeBoorT(t*i/(2*spans));
           guide.append({p.x(),p.y(),p.z()});
@@ -1976,9 +1977,12 @@ namespace ego_planner
   double BsplineOptimizer::addQualityCost(const Eigen::MatrixXd &q,Eigen::MatrixXd &gradient) const
   {
     if(!active_quality_) return 0.;
+    Eigen::MatrixXd extra=Eigen::MatrixXd::Zero(3,q.cols());
     const auto m=quality::evaluate(q.data(),static_cast<int>(q.cols()),bspline_interval_,
-        active_quality_guide_,*active_quality_,max_vel_,gradient.data());
-    return m.valid?m.score(*active_quality_):0.;
+        active_quality_guide_,*active_quality_,max_vel_,extra.data());
+    if(!m.valid||!extra.allFinite()) return 0.;
+    gradient+=extra;
+    return m.score(*active_quality_);
   }
 
   bool BsplineOptimizer::improveTrajectoryQuality(UniformBspline &spline,
@@ -1993,8 +1997,13 @@ namespace ego_planner
     const auto guide=makeQualityGuide(points,spline,directional);
     const auto before=quality::evaluate(saved.data(),static_cast<int>(saved.cols()),dt,guide,w,max_vel_);
     diagnostic=w.diagnostics?qualityDetails(before,w,guide.directional):std::string{};
-    if(!w.enabled||!before.valid||before.defect(w)<w.threshold||saved.cols()<7||expired())
+    if(!w.enabled||!before.valid||before.defect(w)<w.threshold||saved.cols()<7||expired()) {
+      if(w.diagnostics) diagnostic+=!w.enabled?"; KEEP_ORIGINAL (quality optimization disabled)":
+          !before.valid?"; KEEP_ORIGINAL (quality unavailable)":
+          expired()?"; KEEP_ORIGINAL (existing deadline/cancellation)":
+          "; KEEP_ORIGINAL (quality deficit below threshold)";
       return false;
+    }
     const auto until=std::min(deadline,Clock::now()+std::chrono::duration_cast<Clock::duration>(
         std::chrono::duration<double,std::milli>(w.budget_ms)));
     if(until<=Clock::now()) {if(w.diagnostics) diagnostic+="; KEEP_ORIGINAL (no quality budget)";return false;}
