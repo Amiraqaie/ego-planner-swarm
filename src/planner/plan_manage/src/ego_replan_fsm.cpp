@@ -132,13 +132,16 @@ namespace ego_planner
     safety_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
                                              std::bind(&EGOReplanFSM::checkCollisionCallback, this));
 
+    odometry_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    rclcpp::SubscriptionOptions odometry_options;
+    odometry_options.callback_group = odometry_group_;
     odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
         "odom_world",
         1,
         [this](const std::shared_ptr<const nav_msgs::msg::Odometry> &msg)
         {
           this->odometryCallback(msg);
-        });
+        }, odometry_options);
     // std::bind(&EGOReplanFSM::odometryCallback, this, std::placeholders::_1));
 
     if (planner_manager_->pp_.drone_id >= 1)
@@ -1034,7 +1037,15 @@ namespace ego_planner
     have_trigger_ = false;
     pending_swarm_publish_.reset();
     joined_waypoint_route_ = false;
-    callEmergencyStop(odom_pos_);
+    if (!commandReplacementHold())
+    {
+      reportGoal(pending_global_goal_->reported_goal, GoalStatus::REJECTED,
+                 "Replacement stopped: no safe hold position was available.");
+      pending_global_goal_.reset();
+      flag_escape_emergency_ = true;
+      changeFSMExecState(EMERGENCY_STOP, "REPLACEMENT_SAFETY");
+      return;
+    }
     changeFSMExecState(WAIT_TARGET, "REPLACEMENT_HOLD");
   }
 
@@ -1188,9 +1199,8 @@ namespace ego_planner
 
     if (pending_global_goal_->wait_for_stop)
     {
+      refreshOdometry();
       const auto now = std::chrono::steady_clock::now();
-      const bool fresh = have_odom_ && latest_odom_received_ &&
-          now - *latest_odom_received_ <= std::chrono::milliseconds(500);
       if (!px4_offboard_.ready() || planner_manager_->grid_map_->getOdomDepthTimeout() ||
           now >= replacement_stop_deadline_)
       {
@@ -1200,7 +1210,7 @@ namespace ego_planner
         clearWaypointQueue("Replacement mission stopped.");
         return;
       }
-      if (!fresh || !odom_vel_.allFinite() || odom_vel_.norm() >= 0.1)
+      if (!hasFreshHoldOdometry() || odom_vel_.norm() >= 0.1)
         return;
       pending_global_goal_->wait_for_stop = false;
     }
@@ -1473,6 +1483,7 @@ namespace ego_planner
 
   bool EGOReplanFSM::activateContinuation(const GlobalRequest &request, GlobalTrajData route)
   {
+    refreshOdometry();
     auto &manager = *planner_manager_;
     auto &live = manager.local_data_;
     if (!px4_offboard_.ready() || live.start_time_.nanoseconds() == 0 || local_cancel_->load() ||
@@ -1484,7 +1495,10 @@ namespace ego_planner
     if (request.continuous_replacement &&
         (manager.grid_map_->getOdomDepthTimeout() || !latest_odom_received_ ||
          std::chrono::steady_clock::now() - *latest_odom_received_ > std::chrono::milliseconds(500)))
+    {
+      manager.setLocalPlanningFailure("Cannot join replacement: planner odometry or depth input is stale.");
       return false;
+    }
     const auto generation = px4_offboard_.generation();
     auto previous = live;
     manager.resetLocalDiagnostics();
@@ -1741,7 +1755,21 @@ namespace ego_planner
       have_new_target_ = false;
       pending_swarm_publish_.reset();
       if (planner_manager_->local_data_.start_time_.nanoseconds() != 0 && px4_offboard_.ready())
-        callEmergencyStop(odom_pos_);
+      {
+        refreshOdometry();
+        if (!hasFreshHoldOdometry())
+        {
+          fallbackReplacement({end_wp, true, exact, false, *msg}, "waiting for fresh odometry after hold");
+          return;
+        }
+        if (!commandReplacementHold())
+        {
+          reportGoal(*msg, GoalStatus::REJECTED, "New goal stopped: no safe hold position was available.");
+          flag_escape_emergency_ = true;
+          changeFSMExecState(EMERGENCY_STOP, "NEW_GOAL_SAFETY");
+          return;
+        }
+      }
       changeFSMExecState(WAIT_TARGET, "NEW_GOAL_HOLD");
     }
     requestGlobalReference({end_wp, true, exact, false,
@@ -1750,23 +1778,34 @@ namespace ego_planner
 
   void EGOReplanFSM::odometryCallback(const std::shared_ptr<const nav_msgs::msg::Odometry> &msg)
   {
-    odom_pos_(0) = msg->pose.pose.position.x;
-    odom_pos_(1) = msg->pose.pose.position.y;
-    odom_pos_(2) = msg->pose.pose.position.z;
+    const auto &p = msg->pose.pose.position;
+    const auto &v = msg->twist.twist.linear;
+    const auto &q = msg->pose.pose.orientation;
+    OdometrySample sample{{p.x, p.y, p.z}, {v.x, v.y, v.z},
+                          Eigen::Quaterniond(q.w, q.x, q.y, q.z), std::chrono::steady_clock::now()};
+    if (!sample.position.allFinite() || !sample.velocity.allFinite() ||
+        !sample.orientation.coeffs().allFinite() || sample.orientation.squaredNorm() < 1e-12)
+      return;
+    std::lock_guard<std::mutex> lock(odometry_mutex_);
+    pending_odometry_ = std::move(sample);
+  }
 
-    odom_vel_(0) = msg->twist.twist.linear.x;
-    odom_vel_(1) = msg->twist.twist.linear.y;
-    odom_vel_(2) = msg->twist.twist.linear.z;
-
-    // odom_acc_ = estimateAcc( msg );
-
-    odom_orient_.w() = msg->pose.pose.orientation.w;
-    odom_orient_.x() = msg->pose.pose.orientation.x;
-    odom_orient_.y() = msg->pose.pose.orientation.y;
-    odom_orient_.z() = msg->pose.pose.orientation.z;
-
+  void EGOReplanFSM::refreshOdometry()
+  {
+    // The receive callback only writes the mailbox. All FSM state, including
+    // waypoint progress, stays in the default callback group.
+    std::optional<OdometrySample> sample;
+    {
+      std::lock_guard<std::mutex> lock(odometry_mutex_);
+      sample.swap(pending_odometry_);
+    }
+    if (!sample)
+      return;
+    odom_pos_ = sample->position;
+    odom_vel_ = sample->velocity;
+    odom_orient_ = sample->orientation;
     have_odom_ = true;
-    latest_odom_received_ = std::chrono::steady_clock::now();
+    latest_odom_received_ = sample->received;
     recordActiveGoalOdometry();
     recordWaypointOdometry();
   }
@@ -2126,6 +2165,7 @@ namespace ego_planner
   void EGOReplanFSM::execFSMCallback()
   {
     exec_timer_->cancel(); // To avoid blockage
+    refreshOdometry();
     px4_offboard_.poll();
     refreshPreviewContext();
     if (waitScheduledHandoff())
@@ -2525,7 +2565,7 @@ namespace ego_planner
 
   void EGOReplanFSM::checkCollisionCallback()
   {
-
+    refreshOdometry();
     LocalTrajData *info = &planner_manager_->local_data_;
     auto map = planner_manager_->grid_map_;
     
@@ -3066,6 +3106,45 @@ namespace ego_planner
         return true;
     }
     return false;
+  }
+
+  bool EGOReplanFSM::hasFreshHoldOdometry() const
+  {
+    return latest_odom_received_ &&
+        std::chrono::steady_clock::now() - *latest_odom_received_ <= std::chrono::milliseconds(200);
+  }
+
+  bool EGOReplanFSM::commandReplacementHold()
+  {
+    refreshOdometry();
+    auto &active = planner_manager_->local_data_;
+    const auto now = rclcpp::Clock().now();
+    Eigen::Vector3d last_command = Eigen::Vector3d::Constant(
+        std::numeric_limits<double>::quiet_NaN());
+    if (active.start_time_.nanoseconds() != 0 && std::isfinite(active.duration_) && active.duration_ > 0.0)
+    {
+      const auto start = px4_offboard_.executionStart(active.start_time_);
+      last_command = active.position_traj_.evaluateDeBoorT(
+          std::clamp((now - start).seconds(), 0.0, active.duration_));
+    }
+
+    const double odometry_age = latest_odom_received_ ?
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - *latest_odom_received_).count() :
+        std::numeric_limits<double>::infinity();
+    const bool fresh = hasFreshHoldOdometry();
+    const auto &map = planner_manager_->grid_map_;
+    if (!fresh && (!last_command.allFinite() || !map->isKnownFreePosition(last_command)))
+    {
+      RCLCPP_WARN(node_->get_logger(),
+          "[HOLD] odometry age=%.3f s; last command is unavailable or no longer known free.", odometry_age);
+      return false;
+    }
+
+    const Eigen::Vector3d hold = fresh ? odom_pos_ : last_command;
+    RCLCPP_INFO(node_->get_logger(), "[HOLD] source=%s odometry_age=%.3f s position=(%.3f, %.3f, %.3f) command_step=%.3f m",
+        fresh ? "fresh_odometry" : "last_safe_command", odometry_age,
+        hold.x(), hold.y(), hold.z(), (hold - last_command).norm());
+    return callEmergencyStop(hold);
   }
 
   bool EGOReplanFSM::callEmergencyStop(Eigen::Vector3d stop_pos)

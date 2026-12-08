@@ -89,6 +89,14 @@ namespace ego_planner
 
     Eigen::Vector3d odom_pos_, odom_vel_, odom_acc_; // odometry state
     Eigen::Quaterniond odom_orient_;
+    struct OdometrySample
+    {
+      Eigen::Vector3d position, velocity;
+      Eigen::Quaterniond orientation;
+      std::chrono::steady_clock::time_point received;
+    };
+    std::mutex odometry_mutex_;
+    std::optional<OdometrySample> pending_odometry_;
 
     Eigen::Vector3d init_pt_, start_pt_, start_vel_, start_acc_, start_yaw_; // start state
     Eigen::Vector3d end_pt_, end_vel_;                                       // goal state
@@ -271,6 +279,7 @@ namespace ego_planner
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr route_sub_;
     rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr cancel_next_waypoint_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+    rclcpp::CallbackGroup::SharedPtr odometry_group_;
     rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr frontier_centers_sub_;
     geometry_msgs::msg::PoseArray::ConstSharedPtr frontier_centers_;
     std::chrono::steady_clock::time_point frontier_received_;
@@ -290,6 +299,9 @@ namespace ego_planner
     /* helper functions */
     bool callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj); // front-end and back-end method
     bool callEmergencyStop(Eigen::Vector3d stop_pos);                          // front-end and back-end method
+    void refreshOdometry();
+    bool hasFreshHoldOdometry() const;
+    bool commandReplacementHold();
     bool planFromGlobalTraj(const int trial_times = 1);
     bool planFromCurrentTraj(const int trial_times = 1);
 
