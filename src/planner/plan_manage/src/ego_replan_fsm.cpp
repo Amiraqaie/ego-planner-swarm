@@ -27,6 +27,9 @@ namespace ego_planner
     node_->declare_parameter("fsm/realworld_experiment", false);
     node_->declare_parameter("fsm/fail_safe", true);
     scheduled_handoff_enabled_ = node_->declare_parameter("fsm/scheduled_handoff_enabled", false);
+    native_replanning_enabled_ = node_->declare_parameter("fsm/native_replanning_enabled", false);
+    if (native_replanning_enabled_ && scheduled_handoff_enabled_)
+      throw std::invalid_argument("Native and scheduled handoff modes are mutually exclusive");
     handoff_lead_time_ = node_->declare_parameter("fsm/handoff_lead_time", 0.30);
     adaptive_handoff_lead_enabled_=node_->declare_parameter("fsm/adaptive_handoff_lead_enabled", true);
     handoff_max_lead_=node_->declare_parameter("fsm/handoff_max_lead", 1.0);
@@ -983,6 +986,14 @@ namespace ego_planner
 
   void EGOReplanFSM::requestGlobalReference(GlobalRequest request)
   {
+    // All ordinary goal transitions, including an idle endpoint hold and
+    // preset waypoint advances, use the transactional continuation path.
+    if (nativeHasPredecessor() && !request.reroute && !request.via && !request.wait_for_stop &&
+        exec_state_ != EMERGENCY_STOP)
+    {
+      request.continuous_replacement = true;
+      request.restart = false;
+    }
     if (pending_global_goal_ && !pending_global_goal_->reroute)
       reportGoal(pending_global_goal_->reported_goal, GoalStatus::CANCELED, "Replaced by a newer goal.");
     if (request.reroute)
@@ -1018,6 +1029,19 @@ namespace ego_planner
       clearWaypointQueue("Replacement canceled.");
       pending_global_goal_.reset();
       prepared_continuation_.reset();
+      return;
+    }
+    if (native_replanning_enabled_ && exec_state_ != EMERGENCY_STOP && nativeCanRetainCommand())
+    {
+      // A rejected optional destination must not cancel a safe command.
+      // Keep the preceding mission identity until a replacement is published.
+      reportGoal(request.reported_goal, GoalStatus::REJECTED,
+                 "Native join failed: " + reason + ". Previous validated command retained.");
+      RCLCPP_WARN(node_->get_logger(), "[NATIVE] Replacement rejected; previous command retained: %s", reason.c_str());
+      pending_global_goal_.reset();
+      prepared_continuation_.reset();
+      global_job_superseded_ = global_job_.valid();
+      clearWaypointQueue("Replacement route rejected; preceding command retained.");
       return;
     }
     reportGoal(request.reported_goal, GoalStatus::LOCAL_RETRY,
@@ -1232,10 +1256,19 @@ namespace ego_planner
       // The active reference already covers the inbound leg. Fit the outbound
       // leg independently so lookahead does not repeat the inbound search.
       const bool outbound_only = strict_route_active_ && request.via && !request.reroute;
-      const Eigen::Vector3d global_start = outbound_only ? *request.via : odom_pos_;
+      Eigen::Vector3d global_start = outbound_only ? *request.via : odom_pos_;
       Eigen::Vector3d global_velocity = odom_vel_;
       if (outbound_only)
         global_velocity.setZero();
+      else if (nativeHasPredecessor())
+      {
+        auto previous = planner_manager_->local_data_;
+        Eigen::Vector3d acceleration;
+        if (!sampleNativeCommand(previous, global_start, global_velocity, acceleration))
+          throw std::runtime_error(planner_manager_->localPlanningFailure());
+        reportDiagnostic(request.reported_goal, GoalStatus::GLOBAL_SEARCH,
+            "[NATIVE] Global reference seeded from executing spline/endpoint command.");
+      }
       global_job_ = std::async(std::launch::async,
           [this, map = std::move(map), swarm = std::move(swarm), cancel,
            start = global_start, velocity = global_velocity, request, outbound_only, use_astar = use_astar_global_]() mutable {
@@ -1314,7 +1347,14 @@ namespace ego_planner
     // Internal preset waypoint advances and reroutes keep the goal identity.
     const bool new_goal = !request.reroute &&
         (request.restart || exec_state_ == WAIT_TARGET || exec_state_ == INIT);
-    if (new_goal)
+    const bool preserve_command = nativeHasPredecessor();
+    if (new_goal && preserve_command)
+    {
+      // The next validated spline carries the new goal identity. Never send
+      // /ego/new_goal here: that message clears the trajectory server.
+      goal_reference_traj_id_ = planner_manager_->local_data_.traj_id_ + 1;
+    }
+    else if (new_goal)
     {
       auto &last_traj_id = planner_manager_->local_data_.traj_id_;
       if (px4_offboard_.enabled())
@@ -1332,7 +1372,8 @@ namespace ego_planner
     if (request.restart)
     {
       pending_swarm_publish_.reset();
-      planner_manager_->local_data_.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
+      if (!preserve_command)
+        planner_manager_->local_data_.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
       flag_escape_emergency_ = true;
       changeFSMExecState(GEN_NEW_TRAJ, "NEW_GOAL");
     }
@@ -1367,6 +1408,55 @@ namespace ego_planner
       global_path.push_back(outbound.referencePosition(outbound.global_duration_));
     }
     visualization_->displayGlobalPathList(global_path, 0.1, 0);
+  }
+
+  bool EGOReplanFSM::nativeHasPredecessor() const
+  {
+    return native_replanning_enabled_ && planner_manager_->local_data_.start_time_.nanoseconds() != 0;
+  }
+
+  bool EGOReplanFSM::sampleNativeCommand(LocalTrajData &previous, Eigen::Vector3d &p,
+                                        Eigen::Vector3d &v, Eigen::Vector3d &a)
+  {
+    auto &manager = *planner_manager_;
+    refreshOdometry();
+    previous.start_time_ = px4_offboard_.executionStart(previous.start_time_);
+    const auto now = rclcpp::Clock().now();
+    if (!px4_offboard_.ready() || manager.grid_map_->getOdomDepthTimeout() ||
+        !latest_odom_received_ ||
+        std::chrono::steady_clock::now() - *latest_odom_received_ > std::chrono::milliseconds(500) ||
+        previous.start_time_.nanoseconds() == 0 || !std::isfinite(previous.duration_) ||
+        previous.duration_ <= 0.0 || now < previous.start_time_)
+    {
+      manager.setLocalPlanningFailure("Native predecessor unavailable or sensing stale; no odometry seed substituted.");
+      return false;
+    }
+    // evaluateLocalCommand clamps to the endpoint and returns zero P derivatives
+    // after expiry, matching traj_server's ENDPOINT_HOLD command.
+    EGOPlannerManager::evaluateLocalCommand(previous, now, p, v, a);
+    if (!p.allFinite() || !v.allFinite() || !a.allFinite() || !odom_pos_.allFinite() ||
+        (p - odom_pos_).norm() > progress_tracking_error_limit_)
+    {
+      manager.setLocalPlanningFailure("Native predecessor tracking error or nonfinite command; no odometry seed substituted.");
+      return false;
+    }
+    return true;
+  }
+
+  bool EGOReplanFSM::nativeCanRetainCommand()
+  {
+    if (!nativeHasPredecessor()) return false;
+    auto old = planner_manager_->local_data_;
+    Eigen::Vector3d p,v,a;
+    if (!sampleNativeCommand(old,p,v,a)) return false;
+    auto &manager = *planner_manager_;
+    if (!manager.grid_map_->useFreeSpaceOnly() || !manager.grid_map_->isKnownFreePosition(p))
+      return false;
+    for (const auto &other : manager.swarm_trajs_buf_)
+      if (other.drone_id >= 0 && other.drone_id != manager.pp_.drone_id) return false;
+    const double elapsed = std::clamp((rclcpp::Clock().now()-old.start_time_).seconds(),0.0,old.duration_);
+    const char *reason = "validation failed";
+    return manager.validateHandoffWindow(old,elapsed,old.duration_,handoff_validation_budget_ms_,&reason);
   }
 
   double EGOReplanFSM::effectiveHandoffLead() const
@@ -1487,7 +1577,8 @@ namespace ego_planner
     auto &manager = *planner_manager_;
     auto &live = manager.local_data_;
     if (!px4_offboard_.ready() || live.start_time_.nanoseconds() == 0 || local_cancel_->load() ||
-        (exec_state_ != EXEC_TRAJ && exec_state_ != REPLAN_TRAJ && exec_state_ != WAIT_TARGET))
+        (exec_state_ != EXEC_TRAJ && exec_state_ != REPLAN_TRAJ && exec_state_ != WAIT_TARGET &&
+         !(native_replanning_enabled_ && exec_state_ == GEN_NEW_TRAJ)))
     {
       manager.setLocalPlanningFailure("Handoff preconditions not met: no running command, cancellation or Offboard unavailable.");
       return false;
@@ -1512,6 +1603,10 @@ namespace ego_planner
           "[HANDOFF] Predicted switch at " + std::to_string(handoff->seconds()) +
           " s; exact start P/V/A fixed before local optimization.");
     }
+    else if (native_replanning_enabled_)
+    {
+      if (!sampleNativeCommand(previous, start_pt_, start_vel_, start_acc_)) return false;
+    }
     else
       EGOPlannerManager::evaluateLocalCommand(previous, rclcpp::Clock().now(), start_pt_, start_vel_, start_acc_);
 
@@ -1520,7 +1615,8 @@ namespace ego_planner
       return false;
     const bool passed = request.via &&
         (odom_pos_ - *request.via).norm() <= waypoint_passage_tolerance_;
-    if (exec_state_ == WAIT_TARGET && (!passed || replacing))
+    if (exec_state_ == WAIT_TARGET && (!passed || replacing) &&
+        !(native_replanning_enabled_ && replacing))
       return false;
     if (passed)
     {
@@ -1571,7 +1667,10 @@ namespace ego_planner
         local_target_pt_, local_target_vel_, true, false, true, scale, true);
     manager.grid_map_->setSearchCancellation(nullptr);
     const auto previous_goal_id = goal_reference_traj_id_;
-    const bool handoff_ready = planned && (handoff ?
+    Eigen::Vector3d native_p,native_v,native_a;
+    const bool native_ready = !native_replanning_enabled_ ||
+        (planned && sampleNativeCommand(previous,native_p,native_v,native_a));
+    const bool handoff_ready = planned && native_ready && (handoff ?
         validateScheduledCandidate(previous, *handoff) : manager.prepareWaypointHandoff(previous));
     if(handoff) recordHandoffLatency(solve_started);
     if (handoff_ready && handoff)
@@ -1620,15 +1719,23 @@ namespace ego_planner
       }
     }
     else
+    {
       waypoint_being_passed_.reset();
+      if (native_replanning_enabled_ && active_reported_goal_ != request.reported_goal)
+        reportGoal(active_reported_goal_, GoalStatus::CANCELED, "Replaced by validated native continuation.");
+    }
     active_reported_goal_ = request.reported_goal;
     resetActiveGoalDistance();
     exact_global_goal_ = request.exact;
     joined_waypoint_route_ = true;
     have_target_ = true;
     have_new_target_ = false;
+    if (native_replanning_enabled_) have_trigger_ = true;
     last_local_goal_status_.clear();
     changeFSMExecState(EXEC_TRAJ, replacing ? "SMOOTH_NEW_GOAL" : "NEXT_WAYPOINT");
+    if (native_replanning_enabled_)
+      reportDiagnostic(request.reported_goal, GoalStatus::TRAJECTORY_READY,
+          "[NATIVE] Continuous replacement published from predecessor spline P/V/A.");
     if (handoff)
       reportLocalGoal(GoalStatus::GLOBAL_READY, "Continuous trajectory scheduled; waiting for activation acknowledgment.");
     else
@@ -1723,21 +1830,27 @@ namespace ego_planner
       planner_manager_->global_data_.via_waypoint_.reset();
     }
     const auto &running = planner_manager_->local_data_;
-    const bool smooth_replacement = explicit_z && have_target_ && px4_offboard_.ready() &&
+    const bool smooth_replacement = (nativeHasPredecessor() && px4_offboard_.ready() &&
+        exec_state_ != EMERGENCY_STOP) ||
+        (explicit_z && have_target_ && px4_offboard_.ready() &&
         (exec_state_ == EXEC_TRAJ || exec_state_ == REPLAN_TRAJ) &&
         running.start_time_.nanoseconds() != 0 &&
-        (rclcpp::Clock().now() - running.start_time_).seconds() < running.duration_;
+        (rclcpp::Clock().now() - running.start_time_).seconds() < running.duration_);
     if (smooth_replacement)
     {
       // Retire the old mission identity but retain its running reference
       // and the safety/replanning FSM until the replacement is validated.
-      reportGoal(active_reported_goal_, GoalStatus::CANCELED, "Replaced by a newer goal.");
-      active_reported_goal_.reset();
-      resetActiveGoalDistance();
-      last_local_goal_status_.clear();
-      final_arrival_wait_.reset();
-      reportGoal(*msg, GoalStatus::GLOBAL_SEARCH, "Preparing smooth goal replacement while the current segment runs.");
-      requestGlobalReference({end_wp, false, exact, false, *msg, std::nullopt, true});
+      if (!native_replanning_enabled_)
+      {
+        reportGoal(active_reported_goal_, GoalStatus::CANCELED, "Replaced by a newer goal.");
+        active_reported_goal_.reset();
+        resetActiveGoalDistance();
+        last_local_goal_status_.clear();
+        final_arrival_wait_.reset();
+      }
+      const auto reported = explicit_z ? std::optional<GoalPose>(*msg) : std::nullopt;
+      reportGoal(reported, GoalStatus::GLOBAL_SEARCH, "Preparing smooth goal replacement while the current segment runs.");
+      requestGlobalReference({end_wp, false, exact, false, reported, std::nullopt, true});
       return;
     }
     if (explicit_z && !have_target_ && exec_state_ == WAIT_TARGET &&
@@ -2141,7 +2254,7 @@ namespace ego_planner
     if(last_periodic_check_!=std::chrono::steady_clock::time_point{} &&
        std::chrono::duration<double>(now-last_periodic_check_).count()<replan_thresh_) return false;
     last_periodic_check_=now;
-    if(!retain_safe_trajectory_ || !safeToRetain(old,elapsed)) return true;
+    if((!retain_safe_trajectory_ && !native_replanning_enabled_) || !safeToRetain(old,elapsed)) return true;
     const double end=std::min(old.duration_,elapsed+replan_progress_horizon_);
     const double progress=referenceProgress(old.position_traj_.evaluateDeBoorT(elapsed),
                                             old.position_traj_.evaluateDeBoorT(end));
@@ -2155,7 +2268,8 @@ namespace ego_planner
   {
     auto &old=planner_manager_->local_data_;
     const double elapsed=(rclcpp::Clock().now()-old.start_time_).seconds();
-    if(!optional_replan_ || !retain_safe_trajectory_ || !safeToRetain(old,elapsed)) return false;
+    if(!optional_replan_ || (!retain_safe_trajectory_ && !native_replanning_enabled_) ||
+       !safeToRetain(old,elapsed)) return false;
     reportDiagnostic(active_reported_goal_,GoalStatus::TRAJECTORY_READY,
         "[REPLAN] KEEP_ACTIVE after optional replan failed; old spline remains validated.");
     changeFSMExecState(EXEC_TRAJ,"KEEP_ACTIVE");
@@ -2181,7 +2295,8 @@ namespace ego_planner
       if (exec_state_ == EMERGENCY_STOP ||
           planner_manager_->grid_map_->getOdomDepthTimeout() ||
           running.start_time_.nanoseconds() == 0 ||
-          (rclcpp::Clock().now() - running.start_time_).seconds() >= running.duration_)
+          (!native_replanning_enabled_ &&
+           (rclcpp::Clock().now() - running.start_time_).seconds() >= running.duration_))
       {
         const auto request = *pending_global_goal_;
         fallbackReplacement(request, "previous trajectory expired or required emergency stop");
@@ -2375,7 +2490,8 @@ namespace ego_planner
       {
         if (t_cur > info->duration_ - 1e-2)
         {
-          if (pending_global_goal_ && pending_global_goal_->continuous_replacement)
+          if (pending_global_goal_ && pending_global_goal_->continuous_replacement &&
+              !native_replanning_enabled_)
           {
             const auto request = *pending_global_goal_;
             fallbackReplacement(request, "previous segment completed before the new join was ready");
@@ -2489,9 +2605,17 @@ namespace ego_planner
 
   bool EGOReplanFSM::planFromGlobalTraj(const int trial_times /*=1*/) // zx-todo
   {
-    start_pt_ = odom_pos_;
-    start_vel_ = odom_vel_;
-    start_acc_.setZero();
+    if (nativeHasPredecessor())
+    {
+      auto previous = planner_manager_->local_data_;
+      if (!sampleNativeCommand(previous,start_pt_,start_vel_,start_acc_)) return false;
+    }
+    else
+    {
+      start_pt_ = odom_pos_;
+      start_vel_ = odom_vel_;
+      start_acc_.setZero();
+    }
 
     bool flag_random_poly_init;
     if (timesOfConsecutiveStateCalls().first == 1)
@@ -2524,6 +2648,16 @@ namespace ego_planner
     };
 
     const double t_cur = elapsed();
+    if (nativeHasPredecessor())
+    {
+      // Geometry may need a fresh seed when the old spline ends or when the
+      // destination changes. Its P/V/A boundary still comes from the command.
+      if (callReboundReplan(watchdog_replan_, false)) return true;
+      if (callReboundReplan(true,false)) return true;
+      for (int i=0;i<trial_times && have_target_ && !local_cancel_->load();++i)
+        if (callReboundReplan(true,true)) return true;
+      return false;
+    }
     if (!planner_manager_->canReuseLocalTrajectory(t_cur))
       return replan_from_odometry();
 
@@ -2693,9 +2827,10 @@ namespace ego_planner
     auto &local = manager.local_data_;
     std::optional<LocalTrajData> previous;
     Eigen::Vector3d old_target, old_velocity;
-    if (px4_offboard_.ready() && (exec_state_ == REPLAN_TRAJ || exec_state_ == EXEC_TRAJ) &&
-        local.start_time_.nanoseconds() != 0 &&
-        (rclcpp::Clock().now() - local.start_time_).seconds() < local.duration_)
+    if (nativeHasPredecessor() ||
+        (px4_offboard_.ready() && (exec_state_ == REPLAN_TRAJ || exec_state_ == EXEC_TRAJ) &&
+         local.start_time_.nanoseconds() != 0 &&
+         (rclcpp::Clock().now() - local.start_time_).seconds() < local.duration_))
     {
       previous = local;
       old_target = local_target_pt_;
@@ -2725,9 +2860,16 @@ namespace ego_planner
     }
     double seed_elapsed=-1.0;
     if(previous) {
+      if (native_replanning_enabled_ &&
+          !sampleNativeCommand(*previous,start_pt_,start_vel_,start_acc_))
+        return false;
       const auto sample_time=handoff ? *handoff : rclcpp::Clock().now();
       seed_elapsed=(sample_time-previous->start_time_).seconds();
-      if(!handoff) EGOPlannerManager::evaluateLocalCommand(*previous,sample_time,start_pt_,start_vel_,start_acc_);
+      if(!handoff && !native_replanning_enabled_)
+        EGOPlannerManager::evaluateLocalCommand(*previous,sample_time,start_pt_,start_vel_,start_acc_);
+      if (native_replanning_enabled_)
+        reportDiagnostic(active_reported_goal_, GoalStatus::GLOBAL_READY,
+            "[NATIVE] Local seed from predecessor spline/endpoint hold, not odometry.");
     }
     getLocalTarget();
 
@@ -2740,7 +2882,10 @@ namespace ego_planner
             (have_new_target_ || flag_use_poly_init || !previous || !manager.canReuseLocalTrajectory(seed_elapsed)),
             flag_randomPolyTraj, !watchdog_replan_, scale, previous.has_value(), seed_elapsed);
     map->setSearchCancellation(nullptr);
-    if (previous && (!plan_and_refine_success || !(handoff ?
+    Eigen::Vector3d native_p,native_v,native_a;
+    const bool native_ready = !native_replanning_enabled_ || !previous ||
+        (plan_and_refine_success && sampleNativeCommand(*previous,native_p,native_v,native_a));
+    if (previous && (!plan_and_refine_success || !native_ready || !(handoff ?
         validateScheduledCandidate(*previous, *handoff) : manager.prepareWaypointHandoff(*previous))))
     {
       restore();

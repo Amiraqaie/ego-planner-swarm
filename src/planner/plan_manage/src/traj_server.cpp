@@ -26,6 +26,7 @@ rclcpp::Publisher<quadrotor_msgs::msg::PositionCommand>::SharedPtr pos_cmd_pub;
 rclcpp::Publisher<std_msgs::msg::Int64>::SharedPtr handoff_ack_pub;
 double handoff_max_lateness_ = 0.05;
 bool execution_diagnostics_enabled_=true;
+bool native_replanning_enabled_=false;
 rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr active_path_pub;
 visualization_msgs::msg::Marker active_path_marker;
 
@@ -588,6 +589,7 @@ int main(int argc, char **argv)
   handoff_ack_pub = node->create_publisher<std_msgs::msg::Int64>("/ego/handoff_ack", 10);
   handoff_max_lateness_ = node->declare_parameter("traj_server/handoff_max_lateness", 0.05);
   execution_diagnostics_enabled_=node->declare_parameter("traj_server/execution_diagnostics_enabled",true);
+  native_replanning_enabled_=node->declare_parameter("traj_server/native_replanning_enabled",false);
   if (!std::isfinite(handoff_max_lateness_) || handoff_max_lateness_ <= 0.0 || handoff_max_lateness_ > 0.5)
   {
     RCLCPP_ERROR(node->get_logger(), "Invalid traj_server/handoff_max_lateness");
@@ -663,6 +665,9 @@ int main(int argc, char **argv)
         if (!px4_offboard_.ready() || !freshOdometry() || odom_speed > scan_max_speed ||
             travelling || buffered_handoff || new_goal_pending || scan_reserved || active_scan)
           return rclcpp_action::GoalResponse::REJECT;
+        if (native_replanning_enabled_ && receive_traj_ &&
+            (odom_position-traj_[0].evaluateDeBoorT(traj_duration_)).norm()>scan_max_drift)
+          return rclcpp_action::GoalResponse::REJECT;
         scan_reserved = true;
         return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
       },
@@ -670,7 +675,12 @@ int main(int argc, char **argv)
       [](const std::shared_ptr<ScanHandle> &handle) {
         scan_reserved = false;
         const auto now = SteadyClock::now();
-        scan_hold = ScanHold{odom_position, odom_yaw_};
+        // Native navigation must resume from the same translation command,
+        // not an odometry-derived position introduced by a yaw-only scan.
+        Eigen::Vector3d hold_position = odom_position;
+        if (native_replanning_enabled_ && receive_traj_)
+          hold_position = traj_[0].evaluateDeBoorT(traj_duration_);
+        scan_hold = ScanHold{hold_position, odom_yaw_};
         active_scan = ActiveScan{handle, now, now, now, odom_yaw_};
       });
 

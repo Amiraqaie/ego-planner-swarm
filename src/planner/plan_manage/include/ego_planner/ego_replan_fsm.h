@@ -125,6 +125,11 @@ namespace ego_planner
     std::chrono::steady_clock::time_point next_handoff_attempt_;
     unsigned int handoff_attempts_ = 0;
     bool scheduled_handoff_enabled_ = false;
+    bool native_replanning_enabled_ = false;
+    bool nativeHasPredecessor() const;
+    bool sampleNativeCommand(LocalTrajData &previous, Eigen::Vector3d &p,
+                             Eigen::Vector3d &v, Eigen::Vector3d &a);
+    bool nativeCanRetainCommand();
     double handoff_lead_time_ = 0.30;
     bool adaptive_handoff_lead_enabled_=true;
     double handoff_max_lead_=1.0, handoff_lead_margin_=0.10, observed_solve_time_=0.0;
