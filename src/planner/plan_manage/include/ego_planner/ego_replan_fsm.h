@@ -129,7 +129,6 @@ namespace ego_planner
     bool nativeHasPredecessor() const;
     bool sampleNativeCommand(LocalTrajData &previous, Eigen::Vector3d &p,
                              Eigen::Vector3d &v, Eigen::Vector3d &a);
-    bool nativeCanRetainCommand();
     double handoff_lead_time_ = 0.30;
     bool adaptive_handoff_lead_enabled_=true;
     double handoff_max_lead_=1.0, handoff_lead_margin_=0.10, observed_solve_time_=0.0;
