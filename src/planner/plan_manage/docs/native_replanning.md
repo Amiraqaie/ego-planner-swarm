@@ -1,6 +1,6 @@
 # Native continuous replanning (experimental)
 
-Enable `fsm/native_replanning_enabled=true` and leave `fsm/scheduled_handoff_enabled=false`. When using NGD's common launch, use `native_replanning_enabled:=true scheduled_handoff_enabled:=false`. Both modes cannot be enabled together. The same native flag is passed to the trajectory server so a yaw-only scan after flight holds the preceding endpoint position.
+Native continuous replanning is the only mode; no mode-selection launch arguments are required. A yaw-only scan after flight holds the preceding endpoint position.
 
 The initial trajectory without a predecessor uses odometry. Thereafter, the global search start and the local P/V/A boundary use the previously published B-spline, sampled at the current command time. An expired spline is sampled at its endpoint with zero velocity and acceleration, matching the trajectory server. Geometry may be reinitialized from a new global reference or local A* without changing the boundary source. Strict route lookahead still fits its outbound global geometry from the required waypoint, but the executable local spline starts from the running command.
 
@@ -18,6 +18,6 @@ No ordinary restart substitutes measured P/V/A for a present predecessor. Missin
 6. Reject a replacement with an unreachable goal: verify the ordinary non-scheduled retry/hold/recovery policy; collision/Offboard loss still triggers existing safety behavior.
 7. Introduce slow optimization, stale sensing or an unsafe predecessor: verify no ordinary odometry substitution while the predecessor exists, and existing safety handling rather than unsafe continuation.
 8. Check scan after endpoint hold and then new navigation goal. Verify that native scan holds the endpoint rather than changing translation to measured odometry.
-9. Repeat with native disabled to check unchanged legacy behavior. Both native and scheduled enabled must fail startup with explicit configuration error.
+9. Verify the common launch has no mode-selection or future-activation arguments. Retention, progress checks, continuation retries and validation settings remain configurable as before.
 
 Compare /ego/goal_status, /planning/bspline, /ego/new_goal and /position_cmd. Tests are a simulation checklist, not executed results.

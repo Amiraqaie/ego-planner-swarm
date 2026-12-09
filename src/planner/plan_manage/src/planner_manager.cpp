@@ -1205,46 +1205,6 @@ namespace ego_planner
     return true;
   }
 
-  bool EGOPlannerManager::validateScheduledHandoff(LocalTrajData &previous,
-      const rclcpp::Time &handoff, double validation_budget_ms)
-  {
-    auto &candidate = local_data_.position_traj_;
-    Eigen::Vector3d p, v, a;
-    evaluateLocalCommand(previous, handoff, p, v, a);
-    const Eigen::Vector3d cp = candidate.evaluateDeBoorT(0.0);
-    const Eigen::Vector3d cv = candidate.getDerivative().evaluateDeBoorT(0.0);
-    const Eigen::Vector3d ca = candidate.getDerivative().getDerivative().evaluateDeBoorT(0.0);
-    const double pe = (cp - p).norm(), ve = (cv - v).norm(), ae = (ca - a).norm();
-    local_diagnostics_.push_back("[HANDOFF] Exact scheduled boundary errors: P=" +
-        std::to_string(pe) + " m, V=" + std::to_string(ve) + " m/s, A=" +
-        std::to_string(ae) + " m/s^2; no post-optimization control edits.");
-    if (!std::isfinite(pe) || !std::isfinite(ve) || !std::isfinite(ae) ||
-        pe > 1e-6 || ve > 1e-6 || ae > 1e-6)
-    {
-      local_planning_failure_ = "Scheduled handoff boundary continuity failed.";
-      return false;
-    }
-    candidate.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
-    double ratio;
-    if (!checkLocalFeasibility(candidate, ratio))
-    {
-      local_diagnostics_.push_back("[KINEMATICS] Scheduled candidate: " +
-          localFeasibilityDetails(candidate));
-      local_planning_failure_ = "Scheduled handoff failed hard kinematic validation.";
-      return false;
-    }
-    const char *reason = "invalid collision interval";
-    if (!validateHandoffWindow(local_data_, 0.0, local_data_.duration_, validation_budget_ms, &reason))
-    {
-      local_planning_failure_ = std::string("Scheduled handoff collision validation failed: ") + reason;
-      return false;
-    }
-    local_data_.start_time_ = handoff;
-    local_diagnostics_.push_back("[KINEMATICS] Scheduled candidate passed: " +
-        localFeasibilityDetails(candidate));
-    return true;
-  }
-
   bool EGOPlannerManager::validateHandoffWindow(LocalTrajData &trajectory, double begin, double end,
       double budget_ms, const char **reason)
   {

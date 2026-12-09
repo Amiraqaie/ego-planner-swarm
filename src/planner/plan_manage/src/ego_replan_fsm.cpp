@@ -26,14 +26,6 @@ namespace ego_planner
     node_->declare_parameter("fsm/emergency_time", 1.0);
     node_->declare_parameter("fsm/realworld_experiment", false);
     node_->declare_parameter("fsm/fail_safe", true);
-    scheduled_handoff_enabled_ = node_->declare_parameter("fsm/scheduled_handoff_enabled", false);
-    native_replanning_enabled_ = node_->declare_parameter("fsm/native_replanning_enabled", false);
-    if (native_replanning_enabled_ && scheduled_handoff_enabled_)
-      throw std::invalid_argument("Native and scheduled handoff modes are mutually exclusive");
-    handoff_lead_time_ = node_->declare_parameter("fsm/handoff_lead_time", 0.30);
-    adaptive_handoff_lead_enabled_=node_->declare_parameter("fsm/adaptive_handoff_lead_enabled", true);
-    handoff_max_lead_=node_->declare_parameter("fsm/handoff_max_lead", 1.0);
-    handoff_lead_margin_=node_->declare_parameter("fsm/handoff_lead_margin", 0.10);
     retain_safe_trajectory_=node_->declare_parameter("fsm/retain_safe_trajectory", true);
     progress_candidate_check_enabled_=node_->declare_parameter("fsm/progress_candidate_check_enabled", true);
     progress_watchdog_enabled_=node_->declare_parameter("fsm/progress_watchdog_enabled", true);
@@ -43,30 +35,20 @@ namespace ego_planner
     progress_watchdog_window_=node_->declare_parameter("fsm/progress_watchdog_window", 3.0);
     progress_watchdog_min_distance_=node_->declare_parameter("fsm/progress_watchdog_min_distance", 0.06);
     progress_tracking_error_limit_=node_->declare_parameter("fsm/progress_tracking_error_limit", 0.35);
-    if(!std::isfinite(handoff_max_lead_) || handoff_max_lead_<=0 || handoff_max_lead_>2 ||
-       !std::isfinite(handoff_lead_margin_) || handoff_lead_margin_<0 || handoff_lead_margin_>1 ||
-       !std::isfinite(replan_progress_horizon_) || replan_progress_horizon_<=0 || replan_progress_horizon_>5 ||
+    if(!std::isfinite(replan_progress_horizon_) || replan_progress_horizon_<=0 || replan_progress_horizon_>5 ||
        !std::isfinite(replan_min_progress_ratio_) || replan_min_progress_ratio_<0 || replan_min_progress_ratio_>1 ||
        !std::isfinite(progress_watchdog_window_) || progress_watchdog_window_<1 ||
        !std::isfinite(progress_watchdog_min_distance_) || progress_watchdog_min_distance_<0 ||
        !std::isfinite(progress_tracking_error_limit_) || progress_tracking_error_limit_<=0)
-      throw std::invalid_argument("Invalid progress or adaptive handoff parameters");
-    handoff_min_publish_lead_ = node_->declare_parameter("fsm/handoff_min_publish_lead", 0.05);
-    handoff_ack_timeout_ = node_->declare_parameter("fsm/handoff_ack_timeout", 0.20);
+      throw std::invalid_argument("Invalid progress parameters");
     handoff_validation_budget_ms_ = node_->declare_parameter("fsm/handoff_validation_budget_ms", 20.0);
-    handoff_retime_scale_ = node_->declare_parameter("fsm/handoff_retime_scale", 1.20);
     handoff_max_attempts_ = node_->declare_parameter("fsm/handoff_max_attempts", 5);
     handoff_retry_interval_ms_ = node_->declare_parameter("fsm/handoff_retry_interval_ms", 150);
-    if (!std::isfinite(handoff_lead_time_) || handoff_lead_time_ <= 0.0 ||
-        handoff_lead_time_ > 2.0 || !std::isfinite(handoff_min_publish_lead_) ||
-        handoff_min_publish_lead_ <= 0.0 || handoff_min_publish_lead_ >= handoff_lead_time_ ||
-        !std::isfinite(handoff_ack_timeout_) || handoff_ack_timeout_ <= 0.0 || handoff_ack_timeout_ > 2.0 ||
-        !std::isfinite(handoff_validation_budget_ms_) || handoff_validation_budget_ms_ <= 0.0 ||
-        handoff_validation_budget_ms_ > 100.0 || !std::isfinite(handoff_retime_scale_) ||
-        handoff_retime_scale_ < 1.0 || handoff_retime_scale_ > 2.0 ||
+    if (!std::isfinite(handoff_validation_budget_ms_) || handoff_validation_budget_ms_ <= 0.0 ||
+        handoff_validation_budget_ms_ > 100.0 ||
         handoff_max_attempts_ < 1 || handoff_max_attempts_ > 10 ||
         handoff_retry_interval_ms_ < 0 || handoff_retry_interval_ms_ > 1000)
-      throw std::invalid_argument("Invalid scheduled handoff timing/retry parameters");
+      throw std::invalid_argument("Invalid continuation validation/retry parameters");
     node_->declare_parameter("fsm/default_goal_height", 1.0);
     node_->get_parameter("fsm/default_goal_height", default_goal_height_);
     node_->declare_parameter("fsm/goal_topic", std::string("/move_base_simple/goal"));
@@ -173,14 +155,6 @@ namespace ego_planner
     
     swarm_trajs_pub_ = node_->create_publisher<traj_utils::msg::MultiBsplines>(pub_topic_name, 10);
     goal_status_pub_ = node_->create_publisher<GoalStatus>("/ego/goal_status", 30);
-    handoff_ack_sub_ = node_->create_subscription<std_msgs::msg::Int64>(
-        "/ego/handoff_ack", 10, [this](std_msgs::msg::Int64::ConstSharedPtr msg) {
-          if (!scheduled_previous_)
-            return;
-          const auto id = planner_manager_->local_data_.traj_id_;
-          if (msg->data == id || msg->data == -id - 1)
-            scheduled_ack_id_ = msg->data;
-        });
     new_goal_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ego/new_goal", 10);
     broadcast_bspline_pub_ = node_->create_publisher<traj_utils::msg::Bspline>("planning/broadcast_bspline_from_planner", 10);
     broadcast_bspline_sub_ = node_->create_subscription<traj_utils::msg::Bspline>(
@@ -616,7 +590,7 @@ namespace ego_planner
 
   void EGOReplanFSM::dispatchNextWaypoint()
   {
-    if (scheduled_previous_ || waypoint_queue_.empty() || pending_global_goal_ || global_job_.valid() ||
+    if (waypoint_queue_.empty() || pending_global_goal_ || global_job_.valid() ||
         planner_manager_->global_data_.via_waypoint_ || !px4_offboard_.ready())
       return;
     const bool running = have_target_ && active_reported_goal_ &&
@@ -917,9 +891,8 @@ namespace ego_planner
       detail += "\n  - Candidate failed: " + (planner_manager_->localPlanningFailure().empty() ?
           std::string("handoff/publication refused or planning canceled") : planner_manager_->localPlanningFailure());
     else
-      detail += scheduled_previous_ ? "\n  - Candidate published for future activation; not yet executing." :
-                                      "\n  - Candidate published.";
-    reportDiagnostic(goal, accepted ? (scheduled_previous_ ? GoalStatus::GLOBAL_READY : GoalStatus::TRAJECTORY_READY) :
+      detail += "\n  - Candidate published.";
+    reportDiagnostic(goal, accepted ? GoalStatus::TRAJECTORY_READY :
                                      GoalStatus::LOCAL_RETRY, detail);
   }
 
@@ -1083,7 +1056,7 @@ namespace ego_planner
         if (activateContinuation(request, *prepared_continuation_))
         {
           reportDiagnostic(request.reported_goal, GoalStatus::TRAJECTORY_READY,
-              std::string(scheduled_previous_ ? "[HANDOFF] Scheduled on attempt " : "[HANDOFF] Accepted on attempt ") +
+              std::string("[HANDOFF] Accepted on attempt ") +
               std::to_string(handoff_attempts_ + 1) + "/" + std::to_string(handoff_max_attempts_) + ".");
           prepared_continuation_.reset();
           pending_global_goal_.reset();
@@ -1399,7 +1372,7 @@ namespace ego_planner
 
   bool EGOReplanFSM::nativeHasPredecessor() const
   {
-    return native_replanning_enabled_ && planner_manager_->local_data_.start_time_.nanoseconds() != 0;
+    return planner_manager_->local_data_.start_time_.nanoseconds() != 0;
   }
 
   bool EGOReplanFSM::sampleNativeCommand(LocalTrajData &previous, Eigen::Vector3d &p,
@@ -1429,118 +1402,6 @@ namespace ego_planner
     return true;
   }
 
-  double EGOReplanFSM::effectiveHandoffLead() const
-  {
-    if(!adaptive_handoff_lead_enabled_) return handoff_lead_time_;
-    return std::clamp(observed_solve_time_+handoff_lead_margin_+handoff_min_publish_lead_,
-                      handoff_lead_time_,std::max(handoff_lead_time_,handoff_max_lead_));
-  }
-
-  void EGOReplanFSM::recordHandoffLatency(std::chrono::steady_clock::time_point started)
-  {
-    const double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
-    observed_solve_time_=std::max(elapsed,0.95*observed_solve_time_);
-  }
-
-  std::optional<rclcpp::Time> EGOReplanFSM::predictHandoff(LocalTrajData &previous)
-  {
-    auto &manager = *planner_manager_;
-    const auto now = rclcpp::Clock().now();
-    // Normalize the predecessor start exactly as the trajectory server does
-    // after entry into Offboard.
-    previous.start_time_ = px4_offboard_.executionStart(previous.start_time_);
-    const auto handoff = now + rclcpp::Duration::from_seconds(effectiveHandoffLead());
-    const double elapsed = (now - previous.start_time_).seconds();
-    const double switch_elapsed = (handoff - previous.start_time_).seconds();
-    if (!px4_offboard_.ready() || manager.grid_map_->getOdomDepthTimeout() ||
-        !latest_odom_received_ ||
-        std::chrono::steady_clock::now() - *latest_odom_received_ > std::chrono::milliseconds(500) ||
-        elapsed < 0.0 || switch_elapsed >= previous.duration_)
-    {
-      manager.setLocalPlanningFailure("Cannot schedule handoff: stale sensing, Offboard unavailable or insufficient running spline duration.");
-      return std::nullopt;
-    }
-    EGOPlannerManager::evaluateLocalCommand(previous, handoff, start_pt_, start_vel_, start_acc_);
-    if (!start_pt_.allFinite() || !start_vel_.allFinite() || !start_acc_.allFinite())
-    {
-      manager.setLocalPlanningFailure("Predicted handoff state is nonfinite.");
-      return std::nullopt;
-    }
-    return handoff;
-  }
-
-  bool EGOReplanFSM::validateScheduledCandidate(LocalTrajData &previous, const rclcpp::Time &handoff)
-  {
-    auto &manager = *planner_manager_;
-    const double remaining = (handoff - rclcpp::Clock().now()).seconds();
-    if (remaining < handoff_min_publish_lead_)
-    {
-      manager.setLocalPlanningFailure("Scheduled handoff deadline missed during optimization; remaining lead=" +
-          std::to_string(remaining) + " s, required=" + std::to_string(handoff_min_publish_lead_) +
-          " s; discard candidate.");
-      return false;
-    }
-    const char *reason = "old spline collision or validation timeout";
-    const double begin = std::max(0.0, (rclcpp::Clock().now() - previous.start_time_).seconds());
-    const double end = (handoff - previous.start_time_).seconds();
-    if (!manager.validateHandoffWindow(previous, begin, end, handoff_validation_budget_ms_, &reason))
-    {
-      manager.setLocalPlanningFailure(std::string("Old trajectory not validated until switch: ") + reason);
-      return false;
-    }
-    return manager.validateScheduledHandoff(previous, handoff, handoff_validation_budget_ms_);
-  }
-
-  void EGOReplanFSM::abortScheduledHandoff(const std::string &reason)
-  {
-    reportDiagnostic(active_reported_goal_, GoalStatus::SAFETY_STOP,
-                     "[HANDOFF] Scheduled switch aborted: " + reason + "; commanding emergency hold.");
-    scheduled_previous_.reset();
-    scheduled_ack_id_ = 0;
-    pending_swarm_publish_.reset();
-    // A higher-ID immediate stop supersedes both active and buffered splines.
-    callEmergencyStop(odom_pos_);
-    flag_escape_emergency_ = false;
-    changeFSMExecState(EMERGENCY_STOP, "SCHEDULED_HANDOFF_ABORT");
-  }
-
-  bool EGOReplanFSM::waitScheduledHandoff()
-  {
-    if (!scheduled_previous_)
-      return false;
-    auto &candidate = planner_manager_->local_data_;
-    const auto now = rclcpp::Clock().now();
-    // If activation already happened, use the new executing trajectory as
-    // predecessor for a newer goal instead of commanding an unnecessary hold.
-    if (scheduled_ack_id_ == candidate.traj_id_ && now >= candidate.start_time_)
-    {
-      scheduled_previous_.reset();
-      scheduled_ack_id_ = 0;
-      reportDiagnostic(active_reported_goal_, GoalStatus::TRAJECTORY_READY,
-          "[HANDOFF] Trajectory server confirmed activation, ID=" + std::to_string(candidate.traj_id_) + ".");
-      reportLocalGoal(GoalStatus::TRAJECTORY_READY, "Scheduled continuous trajectory is active.");
-      return false;
-    }
-    bool superseded = false;
-    {
-      std::lock_guard<std::mutex> lock(goal_input_mutex_);
-      superseded = static_cast<bool>(newest_goal_);
-    }
-    if (superseded || local_cancel_->load())
-    {
-      abortScheduledHandoff("newer goal or cancellation invalidated pending switch");
-      return true;
-    }
-    if (scheduled_ack_id_ == -candidate.traj_id_ - 1)
-    {
-      abortScheduledHandoff("trajectory server rejected scheduled candidate");
-      return true;
-    }
-    if ((now - candidate.start_time_).seconds() > handoff_ack_timeout_)
-      abortScheduledHandoff("activation acknowledgment timed out");
-    return true;
-  }
-
   bool EGOReplanFSM::activateContinuation(const GlobalRequest &request, GlobalTrajData route)
   {
     refreshOdometry();
@@ -1548,7 +1409,7 @@ namespace ego_planner
     auto &live = manager.local_data_;
     if (!px4_offboard_.ready() || live.start_time_.nanoseconds() == 0 || local_cancel_->load() ||
         (exec_state_ != EXEC_TRAJ && exec_state_ != REPLAN_TRAJ && exec_state_ != WAIT_TARGET &&
-         !(native_replanning_enabled_ && exec_state_ == GEN_NEW_TRAJ)))
+         exec_state_ != GEN_NEW_TRAJ))
     {
       manager.setLocalPlanningFailure("Handoff preconditions not met: no running command, cancellation or Offboard unavailable.");
       return false;
@@ -1563,30 +1424,14 @@ namespace ego_planner
     const auto generation = px4_offboard_.generation();
     auto previous = live;
     manager.resetLocalDiagnostics();
-    std::optional<rclcpp::Time> handoff;
-    if (scheduled_handoff_enabled_)
-    {
-      handoff = predictHandoff(previous);
-      if (!handoff)
-        return false;
-      reportDiagnostic(request.reported_goal, GoalStatus::GLOBAL_READY,
-          "[HANDOFF] Predicted switch at " + std::to_string(handoff->seconds()) +
-          " s; exact start P/V/A fixed before local optimization.");
-    }
-    else if (native_replanning_enabled_)
-    {
-      if (!sampleNativeCommand(previous, start_pt_, start_vel_, start_acc_)) return false;
-    }
-    else
-      EGOPlannerManager::evaluateLocalCommand(previous, rclcpp::Clock().now(), start_pt_, start_vel_, start_acc_);
+    if (!sampleNativeCommand(previous, start_pt_, start_vel_, start_acc_)) return false;
 
     const bool replacing = request.continuous_replacement;
     if (!replacing && !request.via)
       return false;
     const bool passed = request.via &&
         (odom_pos_ - *request.via).norm() <= waypoint_passage_tolerance_;
-    if (exec_state_ == WAIT_TARGET && (!passed || replacing) &&
-        !(native_replanning_enabled_ && replacing))
+    if (exec_state_ == WAIT_TARGET && !passed && !replacing)
       return false;
     if (passed)
     {
@@ -1621,40 +1466,18 @@ namespace ego_planner
 
     manager.grid_map_->setSearchCancellation(local_cancel_);
     manager.resetLocalDiagnostics();
-    const double scale = handoff ? std::pow(handoff_retime_scale_, std::min(handoff_attempts_, 3u)) : 1.0;
-    if (handoff)
-    {
-      std::ostringstream detail;
-      detail << "[HANDOFF] Solve attempt " << handoff_attempts_ + 1 << "/" << handoff_max_attempts_
-             << "; lead=" << effectiveHandoffLead() << " s; knot scale=" << scale
-             << "; predecessor=" << previous.traj_id_
-             << "; predicted P=(" << start_pt_.transpose() << "), V=("
-             << start_vel_.transpose() << "), A=(" << start_acc_.transpose() << ").";
-      reportDiagnostic(request.reported_goal, GoalStatus::GLOBAL_READY, detail.str());
-    }
-    const auto solve_started=std::chrono::steady_clock::now();
+    const double scale = 1.0;
     const bool planned = manager.reboundReplan(start_pt_, start_vel_, start_acc_,
         local_target_pt_, local_target_vel_, true, false, true, scale, true);
     manager.grid_map_->setSearchCancellation(nullptr);
     const auto previous_goal_id = goal_reference_traj_id_;
-    const bool handoff_ready = planned && (handoff ?
-        validateScheduledCandidate(previous, *handoff) : manager.prepareWaypointHandoff(previous));
-    if(handoff) recordHandoffLatency(solve_started);
-    if (handoff_ready && handoff)
-    {
-      scheduled_previous_ = previous;
-      scheduled_ack_id_ = 0;
-    }
+    const bool handoff_ready = planned && manager.prepareWaypointHandoff(previous);
     if (handoff_ready && replacing)
       goal_reference_traj_id_ = live.traj_id_;
     // For smooth replacement the validated spline itself carries the new
     // mission ID. A separate new-goal notification would clear the server.
     if (!handoff_ready || !publishLocalSpline(generation))
     {
-      if (handoff_ready && handoff)
-        manager.setLocalPlanningFailure("Scheduled publication refused or minimum lead expired.");
-      scheduled_previous_.reset();
-      scheduled_ack_id_ = 0;
       reportLocalDiagnostics(request.reported_goal, false, "[LOCAL/HANDOFF] Candidate not activated");
       goal_reference_traj_id_ = previous_goal_id;
       manager.global_data_ = std::move(old_route);
@@ -1666,9 +1489,7 @@ namespace ego_planner
       return false;
     }
 
-    reportLocalDiagnostics(request.reported_goal, true, handoff ?
-        "[LOCAL/HANDOFF] Candidate scheduled; awaiting trajectory-server activation" :
-        "[LOCAL/HANDOFF] Candidate activated");
+    reportLocalDiagnostics(request.reported_goal, true, "[LOCAL/HANDOFF] Candidate activated");
     resetPassageTracking();
     final_arrival_wait_.reset();
     if (!replacing)
@@ -1688,7 +1509,7 @@ namespace ego_planner
     else
     {
       waypoint_being_passed_.reset();
-      if (native_replanning_enabled_ && active_reported_goal_ != request.reported_goal)
+      if (active_reported_goal_ != request.reported_goal)
         reportGoal(active_reported_goal_, GoalStatus::CANCELED, "Replaced by validated native continuation.");
     }
     active_reported_goal_ = request.reported_goal;
@@ -1697,16 +1518,12 @@ namespace ego_planner
     joined_waypoint_route_ = true;
     have_target_ = true;
     have_new_target_ = false;
-    if (native_replanning_enabled_) have_trigger_ = true;
+    have_trigger_ = true;
     last_local_goal_status_.clear();
     changeFSMExecState(EXEC_TRAJ, replacing ? "SMOOTH_NEW_GOAL" : "NEXT_WAYPOINT");
-    if (native_replanning_enabled_)
-      reportDiagnostic(request.reported_goal, GoalStatus::TRAJECTORY_READY,
-          "[NATIVE] Continuous replacement published from predecessor spline P/V/A.");
-    if (handoff)
-      reportLocalGoal(GoalStatus::GLOBAL_READY, "Continuous trajectory scheduled; waiting for activation acknowledgment.");
-    else
-      reportLocalGoal(GoalStatus::TRAJECTORY_READY, replacing ?
+    reportDiagnostic(request.reported_goal, GoalStatus::TRAJECTORY_READY,
+        "[NATIVE] Continuous replacement published from predecessor spline P/V/A.");
+    reportLocalGoal(GoalStatus::TRAJECTORY_READY, replacing ?
           "New goal is active on a continuous trajectory." :
           "The next waypoint is active on a continuous trajectory.");
     publishSwarmTrajs(false);
@@ -2124,8 +1941,6 @@ namespace ego_planner
     }
     pending_global_goal_.reset();
     prepared_continuation_.reset();
-    scheduled_previous_.reset();
-    scheduled_ack_id_ = 0;
     pending_swarm_publish_.reset();
     planner_manager_->local_data_.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
     if (exec_state_ != INIT)
@@ -2168,7 +1983,7 @@ namespace ego_planner
         local_cancel_->load() || !px4_offboard_.ready() || manager.pp_.drone_id>0 ||
         !manager.grid_map_->useFreeSpaceOnly() || manager.grid_map_->getOdomDepthTimeout() ||
         !latest_odom_received_ || std::chrono::steady_clock::now()-*latest_odom_received_>std::chrono::milliseconds(500) ||
-        elapsed<0 || old.duration_-elapsed<std::max(replan_progress_horizon_,effectiveHandoffLead()+0.5))
+        elapsed<0 || old.duration_-elapsed<std::max(replan_progress_horizon_,native_min_extension_horizon_))
       return false;
     for(const auto &other:manager.swarm_trajs_buf_)
       if(other.drone_id>=0 && other.drone_id!=manager.pp_.drone_id) return false;
@@ -2214,7 +2029,7 @@ namespace ego_planner
   {
     const auto now=std::chrono::steady_clock::now();
     // Never delay an essential extension near the end of the current segment.
-    if(old.duration_-elapsed<=std::max(replan_progress_horizon_,effectiveHandoffLead()+0.5)) return true;
+    if(old.duration_-elapsed<=std::max(replan_progress_horizon_,native_min_extension_horizon_)) return true;
     if(last_periodic_check_!=std::chrono::steady_clock::time_point{} &&
        std::chrono::duration<double>(now-last_periodic_check_).count()<replan_thresh_) return false;
     last_periodic_check_=now;
@@ -2245,11 +2060,6 @@ namespace ego_planner
     refreshOdometry();
     px4_offboard_.poll();
     refreshPreviewContext();
-    if (waitScheduledHandoff())
-    {
-      exec_timer_->reset();
-      return;
-    }
     processLatestGoal();
     updateWaypointPassage();
     if (pending_global_goal_ && pending_global_goal_->continuous_replacement)
@@ -2257,22 +2067,13 @@ namespace ego_planner
       const auto &running = planner_manager_->local_data_;
       if (exec_state_ == EMERGENCY_STOP ||
           planner_manager_->grid_map_->getOdomDepthTimeout() ||
-          running.start_time_.nanoseconds() == 0 ||
-          (!native_replanning_enabled_ &&
-           (rclcpp::Clock().now() - running.start_time_).seconds() >= running.duration_))
+          running.start_time_.nanoseconds() == 0)
       {
         const auto request = *pending_global_goal_;
         fallbackReplacement(request, "previous trajectory expired or required emergency stop");
       }
     }
     pollGlobalReference();
-    // A continuation can schedule a future start inside pollGlobalReference.
-    // Do not evaluate the pending spline as if it were already executing.
-    if (scheduled_previous_)
-    {
-      exec_timer_->reset();
-      return;
-    }
     dispatchNextWaypoint();
 
     static int fsm_num = 0;
@@ -2453,13 +2254,6 @@ namespace ego_planner
       {
         if (t_cur > info->duration_ - 1e-2)
         {
-          if (pending_global_goal_ && pending_global_goal_->continuous_replacement &&
-              !native_replanning_enabled_)
-          {
-            const auto request = *pending_global_goal_;
-            fallbackReplacement(request, "previous segment completed before the new join was ready");
-            goto force_return;
-          }
           if (target_type_ != TARGET_TYPE::PRESET_TARGET)
           {
             if (planner_manager_->global_data_.via_waypoint_)
@@ -2664,23 +2458,6 @@ namespace ego_planner
     auto map = planner_manager_->grid_map_;
     
     px4_offboard_.poll();
-    if (scheduled_previous_ && px4_offboard_.ready())
-    {
-      auto &previous = *scheduled_previous_;
-      const auto now = rclcpp::Clock().now();
-      const double old_begin = std::max(0.0, (now - previous.start_time_).seconds());
-      const double old_end = (info->start_time_ - previous.start_time_).seconds();
-      const double new_begin = std::max(0.0, (now - info->start_time_).seconds());
-      const char *reason = "collision validation failed";
-      if (map->getOdomDepthTimeout() || !latest_odom_received_ ||
-          std::chrono::steady_clock::now() - *latest_odom_received_ > std::chrono::milliseconds(500))
-        abortScheduledHandoff("odometry/depth input timed out");
-      else if (!planner_manager_->validateHandoffWindow(previous, old_begin, old_end, handoff_validation_budget_ms_, &reason))
-        abortScheduledHandoff(std::string("running prefix became unsafe: ") + reason);
-      else if (!planner_manager_->validateHandoffWindow(*info, new_begin, info->duration_, handoff_validation_budget_ms_, &reason))
-        abortScheduledHandoff(std::string("scheduled candidate became unsafe: ") + reason);
-      return;
-    }
     if (!px4_offboard_.ready() || pending_swarm_publish_ ||
         exec_state_ == WAIT_TARGET || info->start_time_.seconds() < 1e-5)
       return;
@@ -2807,48 +2584,30 @@ namespace ego_planner
       local_target_pt_=old_target;local_target_vel_=old_velocity;
     };
     manager.resetLocalDiagnostics();
-    std::optional<rclcpp::Time> handoff;
-    if (scheduled_handoff_enabled_ && previous)
-    {
-      handoff = predictHandoff(*previous);
-      if (!handoff)
-      {
-        reportDiagnostic(active_reported_goal_, GoalStatus::LOCAL_RETRY,
-            "[HANDOFF] " + manager.localPlanningFailure());
-        return false;
-      }
-    }
     double seed_elapsed=-1.0;
     if(previous) {
-      if (native_replanning_enabled_ &&
-          !sampleNativeCommand(*previous,start_pt_,start_vel_,start_acc_))
+      if (!sampleNativeCommand(*previous,start_pt_,start_vel_,start_acc_))
         return false;
-      const auto sample_time=handoff ? *handoff : rclcpp::Clock().now();
+      const auto sample_time=rclcpp::Clock().now();
       seed_elapsed=(sample_time-previous->start_time_).seconds();
-      if(!handoff && !native_replanning_enabled_)
-        EGOPlannerManager::evaluateLocalCommand(*previous,sample_time,start_pt_,start_vel_,start_acc_);
-      if (native_replanning_enabled_)
-        reportDiagnostic(active_reported_goal_, GoalStatus::GLOBAL_READY,
-            "[NATIVE] Local seed from predecessor spline/endpoint hold, not odometry.");
+      reportDiagnostic(active_reported_goal_, GoalStatus::GLOBAL_READY,
+          "[NATIVE] Local seed from predecessor spline/endpoint hold, not odometry.");
     }
     getLocalTarget();
 
     auto map = planner_manager_->grid_map_;
     map->setSearchCancellation(local_cancel_);
-    const double scale = handoff && flag_randomPolyTraj ? handoff_retime_scale_ : 1.0;
-    const auto solve_started=std::chrono::steady_clock::now();
+    const double scale = 1.0;
     bool plan_and_refine_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_,
             (have_new_target_ || flag_use_poly_init || !previous || !manager.canReuseLocalTrajectory(seed_elapsed)),
             flag_randomPolyTraj, !watchdog_replan_, scale, previous.has_value(), seed_elapsed);
     map->setSearchCancellation(nullptr);
-    if (previous && (!plan_and_refine_success || !(handoff ?
-        validateScheduledCandidate(*previous, *handoff) : manager.prepareWaypointHandoff(*previous))))
+    if (previous && (!plan_and_refine_success || !manager.prepareWaypointHandoff(*previous)))
     {
       restore();
       plan_and_refine_success = false;
     }
-    if(handoff) recordHandoffLatency(solve_started);
     if (px4_offboard_.poll())
       return false;
     if (local_cancel_->load())
@@ -2862,7 +2621,7 @@ namespace ego_planner
     }
     if(plan_and_refine_success && previous && optional_replan_ && progress_candidate_check_enabled_ &&
        !have_new_target_ && !pending_global_goal_ && !prepared_continuation_) {
-      const auto switch_time=handoff ? *handoff : local.start_time_;
+      const auto switch_time=local.start_time_;
       const double old_elapsed=(switch_time-previous->start_time_).seconds();
       if(safeToRetain(*previous,(rclcpp::Clock().now()-previous->start_time_).seconds()) &&
          old_elapsed>=0.0 && previous->duration_-old_elapsed>=replan_progress_horizon_) {
@@ -2889,36 +2648,23 @@ namespace ego_planner
 
     const auto diagnostic_goal = active_reported_goal_ ? active_reported_goal_ :
         (pending_global_goal_ ? pending_global_goal_->reported_goal : std::nullopt);
-    if (plan_and_refine_success && handoff && previous)
-    {
-      scheduled_previous_ = *previous;
-      scheduled_ack_id_ = 0;
-    }
     if (plan_and_refine_success && !publishLocalSpline(offboard_generation))
     {
       if (previous)
       {
         restore();
-        scheduled_previous_.reset();
-        scheduled_ack_id_ = 0;
-        manager.setLocalPlanningFailure("Scheduled publication refused or minimum lead expired.");
+        manager.setLocalPlanningFailure("Local publication refused.");
       }
       reportLocalDiagnostics(diagnostic_goal, false, "[LOCAL] Publication refused");
       px4_offboard_.poll();
       return false;
     }
     reportLocalDiagnostics(diagnostic_goal, plan_and_refine_success,
-        std::string(handoff ? "[LOCAL/SCHEDULED] " : "[LOCAL] ") +
+        std::string("[LOCAL] ") +
         (flag_randomPolyTraj ? "Randomized initialization requested" :
-         (handoff || flag_use_poly_init ? "Polynomial/global geometry initialization" : "Previous-spline initialization")));
-    if (plan_and_refine_success && handoff)
-      reportDiagnostic(diagnostic_goal, GoalStatus::GLOBAL_READY,
-          "[HANDOFF] Local candidate buffered for time " + std::to_string(handoff->seconds()) +
-          "; predecessor=" + std::to_string(previous->traj_id_) + "; waiting for server activation.");
+         (flag_use_poly_init ? "Polynomial/global geometry initialization" : "Previous-spline initialization")));
 
-    if (plan_and_refine_success && handoff)
-      reportLocalGoal(GoalStatus::GLOBAL_READY, "Local trajectory scheduled; awaiting activation acknowledgment.");
-    else if (plan_and_refine_success)
+    if (plan_and_refine_success)
       reportLocalGoal(GoalStatus::TRAJECTORY_READY, px4_offboard_.ready() ?
           "A safe flight segment is ready and was sent to the trajectory controller." : "Safe local trajectory ready. Waiting for PX4 Offboard mode.");
 
@@ -2934,9 +2680,8 @@ namespace ego_planner
     bspline.start_time = info->start_time_;
     bspline.traj_id = info->traj_id_;
     bspline.goal_reference_traj_id = goal_reference_traj_id_;
-    bspline.scheduled_handoff = scheduled_previous_.has_value();
-    if (scheduled_previous_)
-      bspline.predecessor_traj_id = scheduled_previous_->traj_id_;
+    // Keep the existing message schema; future-time activation is no longer supported.
+    bspline.scheduled_handoff = false;
 
     Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
     bspline.pos_pts.reserve(pos_pts.cols());
@@ -2961,8 +2706,7 @@ namespace ego_planner
     bool published = false;
     return px4_offboard_.publishIfCurrent(offboard_generation, false, [&] {
           std::lock_guard<std::mutex> lock(goal_input_mutex_);
-          if (!newest_goal_ && (!scheduled_previous_ ||
-              (info->start_time_ - rclcpp::Clock().now()).seconds() >= handoff_min_publish_lead_))
+          if (!newest_goal_)
           {
             bspline_pub_->publish(bspline);
             published = true;
@@ -2972,7 +2716,7 @@ namespace ego_planner
 
   void EGOReplanFSM::publishSwarmTrajs(bool startup_pub)
   {
-    if (scheduled_previous_ || !px4_offboard_.ready())
+    if (!px4_offboard_.ready())
     {
       pending_swarm_publish_ = startup_pub;
       return;
@@ -3252,8 +2996,6 @@ namespace ego_planner
   bool EGOReplanFSM::callEmergencyStop(Eigen::Vector3d stop_pos)
   {
 
-    scheduled_previous_.reset();
-    scheduled_ack_id_ = 0;
     planner_manager_->EmergencyStop(stop_pos);
 
     auto info = &planner_manager_->local_data_;

@@ -23,10 +23,7 @@ int64_t goal_reference_traj_id_ = -1;
 int64_t canceled_goal_reference_traj_id_ = -1;
 ego_planner::Px4Offboard px4_offboard_;
 rclcpp::Publisher<quadrotor_msgs::msg::PositionCommand>::SharedPtr pos_cmd_pub;
-rclcpp::Publisher<std_msgs::msg::Int64>::SharedPtr handoff_ack_pub;
-double handoff_max_lateness_ = 0.05;
 bool execution_diagnostics_enabled_=true;
-bool native_replanning_enabled_=false;
 rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr active_path_pub;
 visualization_msgs::msg::Marker active_path_marker;
 
@@ -41,21 +38,6 @@ vector<UniformBspline> traj_;
 double traj_duration_;
 rclcpp::Time start_time_;
 int64_t traj_id_ = -1;
-struct BufferedHandoff
-{
-  traj_utils::msg::Bspline::ConstPtr message;
-  UniformBspline position;
-  double duration;
-};
-std::optional<BufferedHandoff> buffered_handoff;
-
-void acknowledgeHandoff(int64_t id, bool accepted)
-{
-  std_msgs::msg::Int64 ack;
-  ack.data = accepted ? id : -id - 1;
-  handoff_ack_pub->publish(ack);
-}
-
 // yaw control
 double last_yaw_, last_yaw_dot_;
 double time_forward_;
@@ -167,7 +149,6 @@ void publishActivePath()
 
 void clearTrajectory()
 {
-  buffered_handoff.reset();
   if (receive_traj_)
   {
     active_path_marker.action = visualization_msgs::msg::Marker::DELETE;
@@ -184,17 +165,14 @@ void cancelOffboardGoal()
   finishScan("Lost Offboard during the scan.");
   scan_hold.reset();
   new_goal_pending = false;
-  canceled_goal_reference_traj_id_ = buffered_handoff ?
-      std::max(goal_reference_traj_id_, buffered_handoff->message->goal_reference_traj_id) :
-      goal_reference_traj_id_;
+  canceled_goal_reference_traj_id_ = goal_reference_traj_id_;
   clearTrajectory();
 }
 
 void newGoalCallback(std_msgs::msg::Int32::ConstSharedPtr msg)
 {
   px4_offboard_.poll();
-  if (msg->data < min_valid_traj_id_ || msg->data < traj_id_ ||
-      (buffered_handoff && msg->data < buffered_handoff->message->traj_id))
+  if (msg->data < min_valid_traj_id_ || msg->data < traj_id_)
     return;
 
   finishScan("A navigation goal replaced the scan.");
@@ -227,10 +205,14 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
 {
 
   px4_offboard_.poll();
-  if (msg->traj_id < min_valid_traj_id_ || msg->traj_id <= traj_id_ ||
-      (buffered_handoff && msg->traj_id <= buffered_handoff->message->traj_id))
+  // Legacy message fields stay for ROS interface compatibility only.
+  if (msg->scheduled_handoff)
   {
-    if (msg->scheduled_handoff) acknowledgeHandoff(msg->traj_id, false);
+    RCLCPP_WARN(rclcpp::get_logger("traj_server"), "Future-time handoff is unsupported; ignoring legacy scheduled spline.");
+    return;
+  }
+  if (msg->traj_id < min_valid_traj_id_ || msg->traj_id <= traj_id_)
+  {
     return;
   }
   if (px4_offboard_.enabled())
@@ -238,7 +220,6 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
     if (msg->goal_reference_traj_id <= canceled_goal_reference_traj_id_ ||
         msg->goal_reference_traj_id < goal_reference_traj_id_)
     {
-      if (msg->scheduled_handoff) acknowledgeHandoff(msg->traj_id, false);
       return;
     }
 
@@ -252,7 +233,6 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
   if (msg->order != 3 || msg->pos_pts.size() < 4 ||
       msg->knots.size() != msg->pos_pts.size() + 4)
   {
-    if (msg->scheduled_handoff) acknowledgeHandoff(msg->traj_id, false);
     return;
   }
   Eigen::MatrixXd pos_pts(3, msg->pos_pts.size());
@@ -273,7 +253,6 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
   if (!pos_pts.allFinite() || !knots.allFinite() ||
       (knots.tail(knots.size()-1) - knots.head(knots.size()-1)).minCoeff() <= 0.0)
   {
-    if (msg->scheduled_handoff) acknowledgeHandoff(msg->traj_id, false);
     return;
   }
   UniformBspline pos_traj(pos_pts, msg->order, knots(1)-knots(0));
@@ -291,33 +270,9 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
   const double duration = pos_traj.getTimeSum();
   if (!std::isfinite(duration) || duration <= 0.0)
   {
-    if (msg->scheduled_handoff) acknowledgeHandoff(msg->traj_id, false);
     return;
   }
 
-  if (msg->scheduled_handoff)
-  {
-    const auto switch_time = rclcpp::Time(msg->start_time, RCL_SYSTEM_TIME);
-    const auto now = rclcpp::Clock().now();
-    const double old_t = (switch_time - px4_offboard_.executionStart(start_time_)).seconds();
-    if (!receive_traj_ || scan_hold || !px4_offboard_.ready() ||
-        msg->predecessor_traj_id != traj_id_ || switch_time <= now ||
-        old_t < 0.0 || old_t >= traj_duration_ ||
-        (pos_traj.evaluateDeBoorT(0.0) - traj_[0].evaluateDeBoorT(old_t)).norm() > 1e-5 ||
-        (pos_traj.getDerivative().evaluateDeBoorT(0.0) - traj_[1].evaluateDeBoorT(old_t)).norm() > 1e-5 ||
-        (pos_traj.getDerivative().getDerivative().evaluateDeBoorT(0.0) -
-         traj_[2].evaluateDeBoorT(old_t)).norm() > 1e-5)
-    {
-      acknowledgeHandoff(msg->traj_id, false);
-      RCLCPP_WARN(rclcpp::get_logger("traj_server"), "Scheduled handoff rejected: late, predecessor mismatch or discontinuous boundary.");
-      return;
-    }
-    buffered_handoff = BufferedHandoff{msg, pos_traj, duration};
-    return;
-  }
-  // An immediate trajectory (especially emergency hold) supersedes a
-  // buffered switch. The shared topic preserves publisher ordering.
-  buffered_handoff.reset();
   activateTrajectory(msg, pos_traj, duration);
 }
 
@@ -430,25 +385,6 @@ void cmdCallback()
   }
 
   rclcpp::Time time_now = rclcpp::Clock().now();
-  if (buffered_handoff &&
-      time_now >= rclcpp::Time(buffered_handoff->message->start_time, RCL_SYSTEM_TIME))
-  {
-    auto pending = std::move(*buffered_handoff);
-    buffered_handoff.reset();
-    const double lateness = (time_now - rclcpp::Time(pending.message->start_time, RCL_SYSTEM_TIME)).seconds();
-    if (lateness > handoff_max_lateness_ || pending.message->predecessor_traj_id != traj_id_)
-    {
-      RCLCPP_WARN(rclcpp::get_logger("traj_server"), "Scheduled activation rejected: lateness=%.6f s or predecessor mismatch.", lateness);
-      acknowledgeHandoff(pending.message->traj_id, false);
-    }
-    else
-    {
-      activateTrajectory(pending.message, pending.position, pending.duration);
-      RCLCPP_INFO(rclcpp::get_logger("traj_server"), "Scheduled trajectory activated: id=%lld lateness=%.6f s",
-                  static_cast<long long>(traj_id_), lateness);
-      acknowledgeHandoff(pending.message->traj_id, true);
-    }
-  }
   double t_cur = 0.0;
   if (!scan_hold)
   {
@@ -586,16 +522,7 @@ int main(int argc, char **argv)
 {
   rclcpp::init(argc, argv);
   auto node = rclcpp::Node::make_shared("traj_server");
-  handoff_ack_pub = node->create_publisher<std_msgs::msg::Int64>("/ego/handoff_ack", 10);
-  handoff_max_lateness_ = node->declare_parameter("traj_server/handoff_max_lateness", 0.05);
   execution_diagnostics_enabled_=node->declare_parameter("traj_server/execution_diagnostics_enabled",true);
-  native_replanning_enabled_=node->declare_parameter("traj_server/native_replanning_enabled",false);
-  if (!std::isfinite(handoff_max_lateness_) || handoff_max_lateness_ <= 0.0 || handoff_max_lateness_ > 0.5)
-  {
-    RCLCPP_ERROR(node->get_logger(), "Invalid traj_server/handoff_max_lateness");
-    rclcpp::shutdown();
-    return 1;
-  }
   active_path_pub = node->create_publisher<visualization_msgs::msg::Marker>(
       "optimal_list", rclcpp::QoS(1).transient_local());
   active_path_marker.header.frame_id = "map";
@@ -663,9 +590,9 @@ int main(int argc, char **argv)
         const bool travelling = receive_traj_ &&
             (rclcpp::Clock().now() - px4_offboard_.executionStart(start_time_)).seconds() < traj_duration_;
         if (!px4_offboard_.ready() || !freshOdometry() || odom_speed > scan_max_speed ||
-            travelling || buffered_handoff || new_goal_pending || scan_reserved || active_scan)
+            travelling || new_goal_pending || scan_reserved || active_scan)
           return rclcpp_action::GoalResponse::REJECT;
-        if (native_replanning_enabled_ && receive_traj_ &&
+        if (receive_traj_ &&
             (odom_position-traj_[0].evaluateDeBoorT(traj_duration_)).norm()>scan_max_drift)
           return rclcpp_action::GoalResponse::REJECT;
         scan_reserved = true;
@@ -678,7 +605,7 @@ int main(int argc, char **argv)
         // Native navigation must resume from the same translation command,
         // not an odometry-derived position introduced by a yaw-only scan.
         Eigen::Vector3d hold_position = odom_position;
-        if (native_replanning_enabled_ && receive_traj_)
+        if (receive_traj_)
           hold_position = traj_[0].evaluateDeBoorT(traj_duration_);
         scan_hold = ScanHold{hold_position, odom_yaw_};
         active_scan = ActiveScan{handle, now, now, now, odom_yaw_};

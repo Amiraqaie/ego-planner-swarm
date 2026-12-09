@@ -43,8 +43,6 @@ namespace ego_planner
         const std::optional<Eigen::Vector3d> &via = std::nullopt);
     bool prepareWaypointHandoff(const LocalTrajData &previous);
     // Scheduled mode validates a finished candidate without editing controls.
-    bool validateScheduledHandoff(LocalTrajData &previous, const rclcpp::Time &handoff,
-                                  double validation_budget_ms);
     bool validateHandoffWindow(LocalTrajData &trajectory, double begin, double end,
                                double budget_ms, const char **reason);
     static void evaluateLocalCommand(LocalTrajData &trajectory, const rclcpp::Time &time,
