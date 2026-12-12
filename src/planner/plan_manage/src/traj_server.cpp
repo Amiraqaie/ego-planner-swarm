@@ -34,6 +34,7 @@ double vel_gain[3] = {0, 0, 0};
 using ego_planner::UniformBspline;
 
 bool receive_traj_ = false;
+std::optional<double> fixed_hold_yaw;
 vector<UniformBspline> traj_;
 double traj_duration_;
 rclcpp::Time start_time_;
@@ -156,6 +157,7 @@ void clearTrajectory()
     active_path_pub->publish(active_path_marker);
   }
   receive_traj_ = false;
+  fixed_hold_yaw.reset();
   traj_.clear();
   reset_on_next_traj_ = true;
 }
@@ -197,6 +199,17 @@ void activateTrajectory(const traj_utils::msg::Bspline::ConstPtr &msg,
   traj_.push_back(traj_[0].getDerivative());
   traj_.push_back(traj_[1].getDerivative());
   traj_duration_ = duration;
+  fixed_hold_yaw.reset();
+  if (msg->yaw_pts.size() == 1 && msg->yaw_dt == 0.0 && std::isfinite(msg->yaw_pts.front()))
+  {
+    const auto points = traj_[0].getControlPoint();
+    if ((points.colwise() - points.col(0)).cwiseAbs().maxCoeff() <= 1e-9)
+    {
+      fixed_hold_yaw = msg->yaw_pts.front();
+      last_yaw_ = *fixed_hold_yaw;
+      last_yaw_dot_ = 0.0;
+    }
+  }
   receive_traj_ = true;
   publishActivePath();
 }
@@ -446,6 +459,12 @@ void cmdCallback()
     yaw_yawdot.first = scan_hold->yaw;
     pos_f = pos;
   }
+  else if (fixed_hold_yaw)
+  {
+    pos = traj_[0].getControlPoint().col(0);
+    pos_f = pos;
+    yaw_yawdot.first = *fixed_hold_yaw;
+  }
   else if (t_cur < traj_duration_)
   {
     pos = traj_[0].evaluateDeBoorT(t_cur);
@@ -503,7 +522,7 @@ void cmdCallback()
     if(now-last>=std::chrono::seconds(1)) {
       const bool fresh=freshOdometry();
       const bool prior=last!=SteadyClock::time_point{};
-      const char *mode=scan_hold?"SCAN_HOLD":t_cur>=traj_duration_?"ENDPOINT_HOLD":
+      const char *mode=scan_hold?"SCAN_HOLD":fixed_hold_yaw?"STOP_HOLD":t_cur>=traj_duration_?"ENDPOINT_HOLD":
           traj_[1].getMaxControlPointNorm()<1e-8?"CONSTANT_SPLINE_HOLD":"ACTIVE_SPLINE";
       RCLCPP_INFO(rclcpp::get_logger("traj_server"),
           "[EXECUTION] id=%lld mode=%s elapsed=%.3f remaining=%.3f speed=%.5f measured_speed=%.5f tracking_error=%.4f cmd_displacement=%.4f measured_displacement=%.4f",

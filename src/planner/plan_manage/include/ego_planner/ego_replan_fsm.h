@@ -1,6 +1,7 @@
 #ifndef _REBO_REPLAN_FSM_H_
 #define _REBO_REPLAN_FSM_H_
 
+#include <std_srvs/srv/trigger.hpp>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -233,6 +234,10 @@ namespace ego_planner
     void enqueueGoal(GoalPose::ConstSharedPtr goal);
     void enqueueRoute(nav_msgs::msg::Path::ConstSharedPtr route);
     void processLatestGoal();
+    using StopReply = std::function<void(const std_srvs::srv::Trigger::Response &)>;
+    void enqueueStop(StopReply reply);
+    bool processStopRequests();
+    bool stopAndHold(std::string &message);
     void publishGoalHeartbeat();
 
     rclcpp::CallbackGroup::SharedPtr goal_input_group_;
@@ -249,6 +254,7 @@ namespace ego_planner
 
     std::mutex goal_input_mutex_;
     GoalPose::ConstSharedPtr newest_goal_;
+    std::vector<StopReply> pending_stops_;
     std::deque<GoalPose> newest_route_tail_;
     std::shared_ptr<std::atomic_bool> local_cancel_ = std::make_shared<std::atomic_bool>(false);
     std::shared_ptr<std::atomic_bool> global_cancel_;
@@ -273,6 +279,7 @@ namespace ego_planner
     geometry_msgs::msg::PoseArray::ConstSharedPtr frontier_centers_;
     std::chrono::steady_clock::time_point frontier_received_;
     rclcpp::Service<nav_msgs::srv::GetPlan>::SharedPtr goal_preview_service_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr stop_service_;
     rclcpp::Service<ego_planner_interfaces::srv::PreviewGoal>::SharedPtr goal_check_service_;
     rclcpp::Subscription<traj_utils::msg::MultiBsplines>::SharedPtr swarm_trajs_sub_;
     rclcpp::Subscription<traj_utils::msg::Bspline>::SharedPtr broadcast_bspline_sub_;
@@ -287,7 +294,7 @@ namespace ego_planner
 
     /* helper functions */
     bool callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj); // front-end and back-end method
-    bool callEmergencyStop(Eigen::Vector3d stop_pos);                          // front-end and back-end method
+    bool callEmergencyStop(Eigen::Vector3d stop_pos, std::optional<double> hold_yaw = std::nullopt);                          // front-end and back-end method
     void refreshOdometry();
     bool hasFreshHoldOdometry() const;
     bool commandReplacementHold();

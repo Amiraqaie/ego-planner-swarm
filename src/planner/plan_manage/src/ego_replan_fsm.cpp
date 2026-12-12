@@ -202,6 +202,16 @@ namespace ego_planner
             enqueuePreview({request->goal, request->tolerance, true,
                 [service, id](PreviewResponse response) { service->send_response(*id, response); }});
           }, rmw_qos_profile_services_default, goal_input_group_);
+      stop_service_ = node_->create_service<std_srvs::srv::Trigger>(
+          "/ego/stop",
+          [this](rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr service,
+                 std::shared_ptr<rmw_request_id_t> id,
+                 std_srvs::srv::Trigger::Request::SharedPtr) {
+            enqueueStop([service, id](const std_srvs::srv::Trigger::Response &response) {
+              auto result = response;
+              service->send_response(*id, result);
+            });
+          }, rmw_qos_profile_services_default, goal_input_group_);
       preview_thread_ = std::thread(&EGOReplanFSM::previewLoop, this);
       waypoint_sub_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
           goal_topic,        // was "/move_base_simple/goal"
@@ -1947,6 +1957,82 @@ namespace ego_planner
       changeFSMExecState(WAIT_TARGET, "OFFBOARD_LOST");
   }
 
+  void EGOReplanFSM::enqueueStop(StopReply reply)
+  {
+    std::lock_guard<std::mutex> lock(goal_input_mutex_);
+    pending_stops_.push_back(std::move(reply));
+    // Interrupt a running local optimization. The FSM thread owns the hold publication.
+    local_cancel_->store(true);
+  }
+
+  bool EGOReplanFSM::processStopRequests()
+  {
+    std::vector<StopReply> replies;
+    {
+      std::lock_guard<std::mutex> lock(goal_input_mutex_);
+      if (pending_stops_.empty())
+        return false;
+      replies.swap(pending_stops_);
+    }
+    std_srvs::srv::Trigger::Response response;
+    response.success = stopAndHold(response.message);
+    for (const auto &reply : replies)
+    {
+      try { reply(response); }
+      catch (const std::exception &error)
+      {
+        RCLCPP_WARN(node_->get_logger(), "Could not answer stop request: %s", error.what());
+      }
+    }
+    return response.success;
+  }
+
+  bool EGOReplanFSM::stopAndHold(std::string &message)
+  {
+    if (!px4_offboard_.ready() || !hasFreshHoldOdometry())
+    {
+      std::lock_guard<std::mutex> lock(goal_input_mutex_);
+      if (pending_stops_.empty() && !newest_goal_)
+        local_cancel_->store(false);
+      message = !px4_offboard_.ready() ? "Stop unavailable: PX4 Offboard is not ready."
+                                      : "Stop unavailable: measured odometry is stale.";
+      return false;
+    }
+
+    const std::string reason = "Canceled by EGO stop request.";
+    {
+      std::lock_guard<std::mutex> lock(goal_input_mutex_);
+      reportGoal(newest_goal_ ? std::optional<GoalPose>(*newest_goal_) : std::nullopt,
+                 GoalStatus::CANCELED, reason);
+      newest_goal_.reset();
+      for (const auto &goal : newest_route_tail_)
+        reportGoal(goal, GoalStatus::CANCELED, reason);
+      newest_route_tail_.clear();
+      if (global_cancel_)
+        global_cancel_->store(true);
+      local_cancel_->store(!pending_stops_.empty());
+    }
+    if (pending_global_goal_ && !pending_global_goal_->reroute)
+      reportGoal(pending_global_goal_->reported_goal, GoalStatus::CANCELED, reason);
+    pending_global_goal_.reset();
+    prepared_continuation_.reset();
+    global_job_superseded_ = global_job_.valid();
+    pending_swarm_publish_.reset();
+    finishReportedGoal(GoalStatus::CANCELED, reason);
+    strict_route_active_ = false;
+    have_target_ = false;
+    have_new_target_ = false;
+    have_trigger_ = false;
+
+    const auto q = odom_orient_.normalized();
+    const double yaw = std::atan2(2.0 * (q.w()*q.z()+q.x()*q.y()),
+                                  1.0 - 2.0 * (q.y()*q.y()+q.z()*q.z()));
+    callEmergencyStop(odom_pos_, yaw);
+    changeFSMExecState(WAIT_TARGET, "STOP_SERVICE");
+    message = "Goal canceled. Holding measured position and heading.";
+    return true;
+  }
+
   double EGOReplanFSM::referenceProgress(const Eigen::Vector3d &from,const Eigen::Vector3d &to)
   {
     auto &route=planner_manager_->global_data_;
@@ -2059,6 +2145,11 @@ namespace ego_planner
     exec_timer_->cancel(); // To avoid blockage
     refreshOdometry();
     px4_offboard_.poll();
+    if (processStopRequests())
+    {
+      exec_timer_->reset();
+      return;
+    }
     refreshPreviewContext();
     processLatestGoal();
     updateWaypointPassage();
@@ -2993,7 +3084,7 @@ namespace ego_planner
     return callEmergencyStop(hold);
   }
 
-  bool EGOReplanFSM::callEmergencyStop(Eigen::Vector3d stop_pos)
+  bool EGOReplanFSM::callEmergencyStop(Eigen::Vector3d stop_pos, std::optional<double> hold_yaw)
   {
 
     planner_manager_->EmergencyStop(stop_pos);
@@ -3005,6 +3096,12 @@ namespace ego_planner
     bspline.order = 3;
     bspline.start_time = info->start_time_;
     bspline.traj_id = info->traj_id_;
+    if (hold_yaw)
+    {
+      // A single yaw point on this constant spline is a measured-heading hold.
+      goal_reference_traj_id_ = info->traj_id_;
+      bspline.yaw_pts.push_back(*hold_yaw);
+    }
     bspline.goal_reference_traj_id = goal_reference_traj_id_;
 
     Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();

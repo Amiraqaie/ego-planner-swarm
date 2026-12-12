@@ -28,6 +28,7 @@ find_package(bspline_opt REQUIRED)
 find_package(traj_utils REQUIRED COMPONENTS traj_utils_lib)
 find_package(cv_bridge REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(PCL REQUIRED)
 find_package(pcl_conversions REQUIRED)
@@ -87,7 +88,7 @@ ament_target_dependencies(ego_planner_node
                           octomap_msgs octomap
                           )
 
-ament_target_dependencies(ego_planner_node ego_planner_interfaces)
+ament_target_dependencies(ego_planner_node ego_planner_interfaces std_srvs)
 
 find_library(TRAJ_UTILS_LIB traj_utils_lib PATHS ${traj_utils_LIBRARY_DIRS})
 
