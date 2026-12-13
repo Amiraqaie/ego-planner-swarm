@@ -12,6 +12,20 @@ namespace ego_planner
   {
     node_ = node;
     
+    escape_enabled_ = node_->declare_parameter("fsm/enable_inflation_escape", true);
+    auto &e = escape_limits_;
+    e.radius = node_->declare_parameter("fsm/escape_search_radius", e.radius);
+    e.speed = node_->declare_parameter("fsm/escape_max_velocity", e.speed);
+    e.acceleration = node_->declare_parameter("fsm/escape_max_acceleration", e.acceleration);
+    e.extra = node_->declare_parameter("fsm/escape_extra_clearance", e.extra);
+    e.timeout = node_->declare_parameter("fsm/escape_timeout", e.timeout);
+    e.body = node_->declare_parameter("fsm/escape_body_radius", e.body);
+    for (double v : {e.radius,e.speed,e.acceleration,e.extra,e.timeout,e.body})
+      if (!std::isfinite(v) || v <= 0)
+        throw std::invalid_argument("Escape parameters must be finite and positive");
+    if (e.body < 0.16 || e.body > 1 || e.radius > 3)
+      throw std::invalid_argument("Invalid escape envelope or search radius");
+
     current_wp_ = 0;
     exec_state_ = FSM_EXEC_STATE::INIT;
     have_target_ = false;
@@ -1045,6 +1059,8 @@ namespace ego_planner
 
   void EGOReplanFSM::pollGlobalReference()
   {
+    if (recovering_ || (have_odom_ && px4_offboard_.ready() &&
+        inflationStart(planner_manager_->grid_map_, odom_pos_))) return;
     if (prepared_continuation_)
     {
       const auto now = std::chrono::steady_clock::now();
@@ -1137,7 +1153,7 @@ namespace ego_planner
       {
         const auto request = *pending_global_goal_;
         pending_global_goal_.reset();
-        if (request.reroute && !have_target_)
+        if (request.reroute && !have_target_ && !request.after_escape)
           return;
 
         for (const auto &event : result.diagnostics)
@@ -1170,7 +1186,9 @@ namespace ego_planner
           reportDiagnostic(request.reported_goal, GoalStatus::GLOBAL_FIT,
               std::string(result.route ? "[GLOBAL] Live-map validation failed: " :
                                          "[GLOBAL] Search/fitting failed: ") + reason);
-          if (request.continuous_replacement)
+          if (request.after_escape && request.reroute)
+            finishReportedGoal(GoalStatus::REJECTED, "Could not safely resume after recovery: " + std::string(reason));
+          else if (request.continuous_replacement)
             fallbackReplacement(request, reason);
           else if (request.via && !request.reroute)
             deferContinuation(request, reason);
@@ -1604,6 +1622,17 @@ namespace ego_planner
 
     const auto map = planner_manager_->grid_map_;
     const bool exact = explicit_z && use_astar_global_ && map->useFreeSpaceOnly();
+    if (recovering_ || (px4_offboard_.ready() && inflationStart(map, odom_pos_))) {
+      if (!map->isKnownFreePosition(end_wp)) {
+        reject("Recovery requires a mapped free destination.");
+        return;
+      }
+      reportGoal(active_reported_goal_, GoalStatus::CANCELED, "Replaced by a newer goal.");
+      active_reported_goal_.reset();
+      have_target_ = false;
+      requestGlobalReference({end_wp, true, exact, false, explicit_z ? std::optional(*msg) : std::nullopt});
+      return;
+    }
     if (explicit_z && !exact)
     {
       std::string reason, frontier_status;
@@ -1925,6 +1954,8 @@ namespace ego_planner
 
   void EGOReplanFSM::cancelOffboardGoal()
   {
+    recovering_ = false;
+    escape_end_.reset();
     if (have_target_)
       RCLCPP_WARN(node_->get_logger(), "Canceling active goal (%.3f, %.3f, %.3f) after Offboard loss",
                   end_pt_.x(), end_pt_.y(), end_pt_.z());
@@ -2000,6 +2031,8 @@ namespace ego_planner
     }
 
     const std::string reason = "Canceled by EGO stop request.";
+    recovering_ = false;
+    escape_end_.reset();
     {
       std::lock_guard<std::mutex> lock(goal_input_mutex_);
       reportGoal(newest_goal_ ? std::optional<GoalPose>(*newest_goal_) : std::nullopt,
@@ -2140,6 +2173,138 @@ namespace ego_planner
     return true;
   }
 
+  double EGOReplanFSM::measuredYaw() const
+  {
+    const auto q = odom_orient_.normalized();
+    return std::atan2(2*(q.w()*q.z()+q.x()*q.y()),1-2*(q.y()*q.y()+q.z()*q.z()));
+  }
+
+  bool EGOReplanFSM::inflationStart(const GridMap::Ptr &map, const Eigen::Vector3d &p) const
+  {
+    return escape_enabled_ && map->useFreeSpaceOnly() && map->isInMap(p) &&
+           map->getInflateOccupancy(p) == 1 && !map->isUnseen(p);
+  }
+
+  std::optional<Eigen::Vector3d> EGOReplanFSM::escapePoint(
+      const GridMap::Ptr &map, const Eigen::Vector3d &p) const
+  {
+    const auto tree = map->recoveryTree();
+    if (!tree || map->getOccupancy(p) != 0) return {};
+    EscapeSpace space(*tree, map->recoveryFreeProbability(), escape_limits_.body);
+    return space.find(p, escape_limits_,
+      [&](const auto &q){ return map->recoveryBounds(q, escape_limits_.body); },
+      [&](const auto &q){ return map->isKnownFreePosition(q); });
+  }
+
+  void EGOReplanFSM::abortEscape(const std::string &reason)
+  {
+    recovering_ = false;
+    escape_end_.reset();
+    RCLCPP_WARN(node_->get_logger(), "Inflation recovery stopped: %s", reason.c_str());
+    if (pending_global_goal_ && !pending_global_goal_->reroute)
+      reportGoal(pending_global_goal_->reported_goal, GoalStatus::REJECTED, reason);
+    pending_global_goal_.reset();
+    finishReportedGoal(GoalStatus::CANCELED, reason);
+    have_target_ = have_new_target_ = false;
+    if (px4_offboard_.ready()) {
+      // Without fresh feedback, freeze the current command rather than fly
+      // back to a stale measured position.
+      Eigen::Vector3d hold = odom_pos_;
+      auto &local = planner_manager_->local_data_;
+      if (!hasFreshHoldOdometry() && nativeHasPredecessor())
+        hold = local.position_traj_.evaluateDeBoorT(std::clamp(
+          (rclcpp::Clock().now()-local.start_time_).seconds(), 0., local.duration_));
+      callEmergencyStop(hold, measuredYaw());
+    }
+    changeFSMExecState(WAIT_TARGET, "ESCAPE_ABORT");
+  }
+
+  bool EGOReplanFSM::handleEscape()
+  {
+    const auto map = planner_manager_->grid_map_;
+    const auto now = std::chrono::steady_clock::now();
+    if (!recovering_) {
+      if ((!have_target_ && !pending_global_goal_) || !have_odom_ || !px4_offboard_.ready() ||
+          !inflationStart(map, odom_pos_)) return false;
+      // Suspend the global worker, retaining the active mission and its FIFO.
+      if (have_target_ && canRerouteMission()) requestWaypointAwareReroute();
+      {
+        std::lock_guard<std::mutex> lock(goal_input_mutex_);
+        if (global_cancel_) global_cancel_->store(true);
+      }
+      global_job_superseded_ = global_job_.valid();
+      prepared_continuation_.reset();
+      pending_swarm_publish_.reset();
+      recovering_ = true;
+      escape_since_ = now;
+      changeFSMExecState(WAIT_TARGET, "INFLATION_ESCAPE");
+      if (!hasFreshHoldOdometry()) {
+        abortEscape("Stale odometry at recovery start.");
+        return true;
+      }
+      callEmergencyStop(odom_pos_, measuredYaw());
+      reportGoal(pending_global_goal_ ? pending_global_goal_->reported_goal : active_reported_goal_,
+                 GoalStatus::GLOBAL_SEARCH, "Inside obstacle clearance. Holding to verify an exit.");
+      return true;
+    }
+    const auto fail = [&](const char *why){ abortEscape(why); return true; };
+    if (!pending_global_goal_) return fail("Recovery mission canceled.");
+    if (!px4_offboard_.ready()) return fail("Offboard lost during recovery.");
+    if (!hasFreshHoldOdometry() || map->getOdomDepthTimeout() ||
+        now-map_received_ > std::chrono::seconds(2))
+      return fail("Recovery stopped because map or odometry is stale.");
+    const auto tree = map->recoveryTree();
+    if (!tree || !planner_manager_->swarm_trajs_buf_.empty())
+      return fail("Recovery requires a raw OctoMap and single-vehicle operation.");
+    if (std::chrono::duration<double>(now-escape_since_).count() >= escape_limits_.timeout)
+      return fail("Recovery timed out. Check clearance and tracking.");
+    const bool settled = odom_vel_.norm() < 0.08;
+    EscapeSpace space(*tree, map->recoveryFreeProbability(), escape_limits_.body);
+    const auto allowed = [&](const auto &p){ return map->recoveryBounds(p,escape_limits_.body); };
+    if (escape_end_) {
+      auto &local = planner_manager_->local_data_;
+      const double t = (rclcpp::Clock().now()-local.start_time_).seconds();
+      const Eigen::Vector3d command = local.position_traj_.evaluateDeBoorT(std::clamp(t,0.,local.duration_));
+      if (!map->isKnownFreePosition(*escape_end_) || (command-odom_pos_).norm()>0.12 ||
+          !space.valid(command,*escape_end_,allowed) || !space.valid(odom_pos_,*escape_end_,allowed))
+        return fail("Escape corridor or tracking is no longer safe.");
+      if (t < local.duration_ || (odom_pos_-*escape_end_).norm()>0.07) return true;
+    }
+    if (!settled) return true;
+    if (map->isKnownFreePosition(odom_pos_) && space.valid(odom_pos_,odom_pos_,allowed)) {
+      recovering_ = false;
+      escape_end_.reset();
+      callEmergencyStop(odom_pos_, measuredYaw());
+      if (pending_global_goal_) {
+        pending_global_goal_->continuous_replacement = pending_global_goal_->wait_for_stop = false;
+        pending_global_goal_->restart = true;
+        pending_global_goal_->after_escape = true;
+        have_target_ = have_new_target_ = false;
+      }
+      RCLCPP_INFO(node_->get_logger(), "Inflation recovery complete. Replanning from measured position.");
+      return false;
+    }
+    if (escape_end_) return true;
+    const auto generation = px4_offboard_.generation();
+    escape_end_ = escapePoint(map,odom_pos_);
+    if (!escape_end_) return fail("No exit with sufficient verified body clearance. Holding.");
+    const auto &pp = planner_manager_->pp_;
+    const double dt = escapeKnot((*escape_end_-odom_pos_).norm(),
+        std::min(pp.max_vel_,escape_limits_.speed), std::min(pp.max_acc_,escape_limits_.acceleration));
+    if (!(pp.max_vel_>0 && pp.max_acc_>0 && dt>0) ||
+        3*dt + std::chrono::duration<double>(now-escape_since_).count() >= escape_limits_.timeout)
+      return fail("Escape exceeds the configured time or motion limits.");
+    Eigen::MatrixXd cp(3,6);
+    cp.leftCols(3).colwise() = odom_pos_;
+    cp.rightCols(3).colwise() = *escape_end_;
+    if (!hasFreshHoldOdometry()) return fail("Odometry expired during escape planning.");
+    planner_manager_->installEscape(UniformBspline(cp,3,dt));
+    if (!publishLocalSpline(generation)) return fail("Escape publication superseded.");
+    RCLCPP_INFO(node_->get_logger(), "Verified inflation exit (%.3f, %.3f, %.3f), duration %.2fs",
+                escape_end_->x(),escape_end_->y(),escape_end_->z(),3*dt);
+    return true;
+  }
+
   void EGOReplanFSM::execFSMCallback()
   {
     exec_timer_->cancel(); // To avoid blockage
@@ -2150,8 +2315,17 @@ namespace ego_planner
       exec_timer_->reset();
       return;
     }
+    const auto revision = planner_manager_->grid_map_->planningRevision();
+    if (revision != escape_revision_) {
+      escape_revision_ = revision;
+      map_received_ = std::chrono::steady_clock::now();
+    }
     refreshPreviewContext();
     processLatestGoal();
+    if (handleEscape()) {
+      exec_timer_->reset();
+      return;
+    }
     updateWaypointPassage();
     if (pending_global_goal_ && pending_global_goal_->continuous_replacement)
     {
@@ -2553,6 +2727,11 @@ namespace ego_planner
     auto map = planner_manager_->grid_map_;
     
     px4_offboard_.poll();
+    if (recovering_ || (have_odom_ && have_target_ && px4_offboard_.ready() &&
+        inflationStart(map, odom_pos_))) {
+      handleEscape();
+      return;
+    }
     if (!px4_offboard_.ready() || pending_swarm_publish_ ||
         exec_state_ == WAIT_TARGET || info->start_time_.seconds() < 1e-5)
       return;
@@ -2799,9 +2978,9 @@ namespace ego_planner
 
     /* 1. publish traj to traj_server */
     bool published = false;
-    return px4_offboard_.publishIfCurrent(offboard_generation, false, [&] {
+    return px4_offboard_.publishIfCurrent(offboard_generation, recovering_, [&] {
           std::lock_guard<std::mutex> lock(goal_input_mutex_);
-          if (!newest_goal_)
+          if (!newest_goal_ && pending_stops_.empty())
           {
             bspline_pub_->publish(bspline);
             published = true;
@@ -2879,6 +3058,8 @@ namespace ego_planner
       rejection_reason = "Waiting for EGO’s first map snapshot. Try again shortly.";
       return {};
     }
+    Eigen::Vector3d search_start = context.odometry.value_or(Eigen::Vector3d::Zero());
+    bool recovering_start = false;
     const bool known_free_only = map->useFreeSpaceOnly();
     const bool global_astar = use_astar_global_ && known_free_only;
     if (goal.header.frame_id != "map")
@@ -2891,7 +3072,15 @@ namespace ego_planner
       rejection_reason = "The drone's current position is outside the planner map bounds.";
     else if (map->getInflateOccupancy((*context.odometry)) > 0 &&
              (!known_free_only || !map->isUnseen((*context.odometry))))
-      rejection_reason = "The drone's current position is in occupied space or inside obstacle clearance.";
+    {
+      const auto exit = inflationStart(map, search_start) ? escapePoint(map, search_start) : std::nullopt;
+      if (!exit)
+        rejection_reason = "Drone inside obstacle clearance. No verified exit available.";
+      else {
+        search_start = *exit;
+        recovering_start = true;
+      }
+    }
     if (!rejection_reason.empty())
       return {};
 
@@ -2925,7 +3114,7 @@ namespace ego_planner
       rejection_reason = "The goal voxel is inside inflated obstacle clearance. Move the marker farther from the obstacle.";
     else if ((requested - (*context.odometry)).norm() < 0.25)
       rejection_reason = "The goal is less than 0.25 m from the drone.";
-    else if (global_astar && !map->searchFreePath((*context.odometry), requested, path, true, deadline, &search_limit_hit))
+    else if (global_astar && !map->searchFreePath(search_start, requested, path, true, deadline, &search_limit_hit))
       rejection_reason = search_limit_hit ?
           "The route search reached its time or node limit before verifying a path." :
           "The goal voxel is free, but no connected known-free route was found from the drone.";
@@ -2941,7 +3130,7 @@ namespace ego_planner
         if (map->searchCanceled() || std::chrono::steady_clock::now() >= deadline)
           break;
         if ((center - requested).norm() <= tolerance && (center - (*context.odometry)).norm() >= 0.25 &&
-            map->searchFreePath((*context.odometry), center, path, true, deadline, &search_limit_hit))
+            map->searchFreePath(search_start, center, path, true, deadline, &search_limit_hit))
         {
           *suggestion_type = Response::SUGGESTION_VOXEL_CENTER;
           break;
@@ -2998,7 +3187,7 @@ namespace ego_planner
         }
         if (map->searchCanceled() || std::chrono::steady_clock::now() >= deadline)
           break;
-        if (map->searchFreePath((*context.odometry), candidate, path, true, deadline, &search_limit_hit))
+        if (map->searchFreePath(search_start, candidate, path, true, deadline, &search_limit_hit))
           break;
         frontier_limit_hit |= search_limit_hit;
       }
@@ -3017,6 +3206,10 @@ namespace ego_planner
     nav_msgs::msg::Path plan;
     plan.header.frame_id = "map";
     plan.header.stamp = node_->now();
+    if (recovering_start) {
+      path.insert(path.begin(), search_start);
+      path.insert(path.begin(), *context.odometry);
+    }
     for (const auto &point : path)
     {
       geometry_msgs::msg::PoseStamped waypoint;

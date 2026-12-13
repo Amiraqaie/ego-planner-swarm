@@ -36,6 +36,9 @@ namespace ego_planner
                        Eigen::Vector3d end_pt, Eigen::Vector3d end_vel, bool flag_polyInit, bool flag_randomPolyTraj, bool allow_global_reference = true,
                        double knot_scale = 1.0, bool hot_start = false, double previous_seed_elapsed = -1.0);
     bool canReuseLocalTrajectory(double elapsed);
+    void installEscape(const UniformBspline &spline) {
+      updateTrajInfo(spline, rclcpp::Clock().now());
+    }
     bool EmergencyStop(Eigen::Vector3d stop_pos);
     std::optional<GlobalTrajData> buildGlobalReference(
         const GridMap::Ptr &map, SwarmTrajData swarm,

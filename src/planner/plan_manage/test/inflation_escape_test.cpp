@@ -1,0 +1,34 @@
+#undef NDEBUG
+#include <cassert>
+#include <ego_planner/inflation_escape.h>
+using namespace ego_planner;
+int main() {
+  using P = Eigen::Vector3d;
+  octomap::OcTree tree(0.1);
+  for (int x=-2;x<15;++x)
+    for (int y=-6;y<=6;++y)
+      for (int z=-6;z<=6;++z) {
+        auto cell = tree.updateNode(octomap::point3d(.1*x+.05,.1*y+.05,.1*z+.05),x<0);
+        cell->setLogOdds(x<0 ? 3 : -3);
+      }
+  EscapeSpace space(tree,.25,.18);
+  EscapeLimits config;
+  auto bounds=[](const P &p){return p.z()<.4;};
+  auto free=[](const P &p){return p.x()>=.2;};
+  const P start(.195,0,0);
+  auto exit=space.find(start,config,bounds,free);
+  assert(exit && exit->x()>=.30 && exit->y()==0 && exit->z()==0);
+  assert(!space.find(P(-.05,0,0),config,bounds,free));
+  assert(!space.find(P(.16,0,0),config,bounds,free));
+  assert(!space.find(P(.195,.69,0),config,bounds,free));
+  assert(!space.valid(*exit,start,bounds));
+  assert(!space.valid(start,P(.5,0,.41),bounds));
+  assert(!space.find(start,config,bounds,[](const P &){return false;}));
+  tree.updateNode(octomap::point3d(.45,.05,.05),true)->setLogOdds(3);
+  assert(!space.valid(start,*exit,bounds));
+  assert(!space.valid(start,P(1.,0,0),bounds));
+  for (double d : {.1,.25,.5}) {
+    const double dt = escapeKnot(d,config.speed,config.acceleration);
+    assert(d/dt<=config.speed+1e-8 && d/(dt*dt)<=config.acceleration+1e-8);
+  }
+}

@@ -234,6 +234,14 @@ public:
                       bool *search_limit_hit = nullptr,
                       std::vector<Eigen::Vector3d> *raw_path = nullptr);
   bool blockedGlobalGoalBoundary(const Eigen::Vector3d &goal, std::vector<Eigen::Vector3d> *centers = nullptr);
+  auto recoveryTree() const { return std::atomic_load(&octree_snapshot_); }
+  double recoveryFreeProbability() const { return global_octree_free_probability_; }
+  bool recoveryBounds(const Eigen::Vector3d &p, double body) {
+    const double ceiling = mp_.virtual_ceil_height_;
+    return isInMap(p) && (ceiling <= -0.5 ||
+      p.z()+body < mp_.map_origin_.z() + (std::floor((ceiling-mp_.map_origin_.z()) *
+        mp_.resolution_inv_)-1)*mp_.resolution_);
+  }
   bool usesGlobalOctree() const { return global_octree_enabled_; }
   bool searchLocalPath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
                        std::vector<Eigen::Vector3d> &path,

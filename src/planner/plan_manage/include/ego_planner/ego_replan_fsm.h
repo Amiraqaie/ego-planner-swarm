@@ -11,6 +11,7 @@
 #include <deque>
 #include <limits>
 #include "ego_planner/px4_offboard.h"
+#include "ego_planner/inflation_escape.h"
 #include <Eigen/Eigen>
 #include <algorithm>
 #include <iostream>
@@ -110,6 +111,16 @@ namespace ego_planner
     int64_t goal_reference_traj_id_ = 0;
     std::optional<bool> pending_swarm_publish_;
 
+    EscapeLimits escape_limits_;
+    bool escape_enabled_ = false, recovering_ = false;
+    std::optional<Eigen::Vector3d> escape_end_;
+    std::chrono::steady_clock::time_point escape_since_, map_received_;
+    size_t escape_revision_ = 0;
+    double measuredYaw() const;
+    bool inflationStart(const GridMap::Ptr &map, const Eigen::Vector3d &p) const;
+    std::optional<Eigen::Vector3d> escapePoint(const GridMap::Ptr &map, const Eigen::Vector3d &p) const;
+    bool handleEscape();
+    void abortEscape(const std::string &reason);
     struct GlobalRequest
     {
       Eigen::Vector3d goal;
@@ -120,6 +131,7 @@ namespace ego_planner
       std::optional<Eigen::Vector3d> via = std::nullopt;
       bool continuous_replacement = false;
       bool wait_for_stop = false;
+      bool after_escape = false;
     };
     std::optional<GlobalRequest> pending_global_goal_;
     std::optional<GlobalTrajData> prepared_continuation_;
