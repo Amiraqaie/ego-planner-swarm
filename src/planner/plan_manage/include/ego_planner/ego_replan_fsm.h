@@ -297,6 +297,7 @@ namespace ego_planner
     bool callEmergencyStop(Eigen::Vector3d stop_pos, std::optional<double> hold_yaw = std::nullopt);                          // front-end and back-end method
     void refreshOdometry();
     bool hasFreshHoldOdometry() const;
+    bool resolveCloseStandaloneGoal();
     bool commandReplacementHold();
     bool planFromGlobalTraj(const int trial_times = 1);
     bool planFromCurrentTraj(const int trial_times = 1);

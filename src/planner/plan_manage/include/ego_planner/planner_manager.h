@@ -24,6 +24,8 @@ namespace ego_planner
   {
     // SECTION stable
   public:
+    static constexpr double min_local_plan_distance = 0.20;
+
     EGOPlannerManager();
     ~EGOPlannerManager();
 

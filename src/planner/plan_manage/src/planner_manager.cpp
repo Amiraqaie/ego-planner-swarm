@@ -415,7 +415,7 @@ namespace ego_planner
       return false;
     local_planning_failure_ = "Could not build a usable initial local trajectory.";
     const auto note = [&](const std::string &detail) { local_diagnostics_.push_back(detail); };
-    if ((start_pt - local_target_pt).norm() < 0.2)
+    if ((start_pt - local_target_pt).norm() < min_local_plan_distance)
     {
       local_planning_failure_ = "Local target is within 0.20 m of the planning start.";
       cout << "Close to goal" << endl;

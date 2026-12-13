@@ -2208,6 +2208,8 @@ namespace ego_planner
       {
         if (have_odom_ && have_target_ && have_trigger_)
         {
+          if (resolveCloseStandaloneGoal())
+            break;
           bool success = planFromGlobalTraj(10); // zx-todo
           if (success)
           {
@@ -2233,6 +2235,8 @@ namespace ego_planner
 
     case GEN_NEW_TRAJ:
     {
+      if (resolveCloseStandaloneGoal())
+        break;
 
       bool success = planFromGlobalTraj(10); // zx-todo
       if (success)
@@ -3049,6 +3053,37 @@ namespace ego_planner
   {
     return latest_odom_received_ &&
         std::chrono::steady_clock::now() - *latest_odom_received_ <= std::chrono::milliseconds(200);
+  }
+
+  bool EGOReplanFSM::resolveCloseStandaloneGoal()
+  {
+    if (!have_target_ || !active_reported_goal_ || target_type_ == TARGET_TYPE::PRESET_TARGET ||
+        strict_route_active_ || pending_global_goal_ || !waypoint_queue_.empty() ||
+        waypoint_being_passed_ || planner_manager_->global_data_.via_waypoint_ ||
+        !px4_offboard_.ready() || !hasFreshHoldOdometry() || !odom_pos_.allFinite() ||
+        (odom_pos_ - end_pt_).norm() >= EGOPlannerManager::min_local_plan_distance)
+      return false;
+
+    const auto &map = planner_manager_->grid_map_;
+    const auto is_safe = [&](const Eigen::Vector3d &position) {
+      return map->useFreeSpaceOnly() ? map->isKnownFreePosition(position) :
+          map->isInMap(position) && map->getInflateOccupancy(position) == 0;
+    };
+    const auto &goal = active_reported_goal_->pose.position;
+    const Eigen::Vector3d requested(goal.x, goal.y, goal.z);
+    const bool reached = !map->getOdomDepthTimeout() && odom_vel_.norm() < 0.1 &&
+        (requested - odom_pos_).norm() <= waypoint_passage_tolerance_ &&
+        is_safe(odom_pos_) && is_safe(requested);
+    if (!commandReplacementHold())
+      return false;
+    have_target_ = false;
+    have_trigger_ = false;
+    have_new_target_ = false;
+    finishReportedGoal(reached ? GoalStatus::REACHED : GoalStatus::REJECTED,
+        reached ? "Odometry confirmed safe arrival at the nearby goal." :
+        "Goal became too close for a local trajectory without confirmed safe arrival. Holding position.");
+    changeFSMExecState(WAIT_TARGET, "CLOSE_GOAL");
+    return true;
   }
 
   bool EGOReplanFSM::commandReplacementHold()
