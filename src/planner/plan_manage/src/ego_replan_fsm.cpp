@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <cmath>
 #include <sstream>
+#include <iomanip>
 
 namespace ego_planner
 {
@@ -48,6 +49,9 @@ namespace ego_planner
     replan_min_progress_ratio_=node_->declare_parameter("fsm/replan_min_progress_ratio", 0.8);
     progress_watchdog_window_=node_->declare_parameter("fsm/progress_watchdog_window", 3.0);
     progress_watchdog_min_distance_=node_->declare_parameter("fsm/progress_watchdog_min_distance", 0.06);
+    tracking_error_radius_ = node_->declare_parameter("fsm/tracking_error_radius", 0.65);
+    if (!std::isfinite(tracking_error_radius_) || tracking_error_radius_ <= 0.)
+      throw std::invalid_argument("Tracking error radius must be finite and positive");
     progress_tracking_error_limit_=node_->declare_parameter("fsm/progress_tracking_error_limit", 0.35);
     if(!std::isfinite(replan_progress_horizon_) || replan_progress_horizon_<=0 || replan_progress_horizon_>5 ||
        !std::isfinite(replan_min_progress_ratio_) || replan_min_progress_ratio_<0 || replan_min_progress_ratio_>1 ||
@@ -2018,7 +2022,43 @@ namespace ego_planner
     return response.success;
   }
 
-  bool EGOReplanFSM::stopAndHold(std::string &message)
+  bool EGOReplanFSM::cancelIfTrackingLost()
+  {
+    // Both timer callbacks run in the FSM's mutually exclusive group.
+    // Sample the executing spline, including its endpoint hold, on the same
+    // clock as traj_server. Do not treat a stale odometry sample as a new fix.
+    if (!nativeHasPredecessor() || !px4_offboard_.ready() || !hasFreshHoldOdometry())
+      return false;
+    auto &local = planner_manager_->local_data_;
+    const auto start = px4_offboard_.executionStart(local.start_time_);
+    const double elapsed = (rclcpp::Clock().now() - start).seconds();
+    if (elapsed < 0. || !std::isfinite(local.duration_) || local.duration_ <= 0.)
+      return false;
+    const auto command = local.position_traj_.evaluateDeBoorT(std::min(elapsed, local.duration_));
+    const double error = (command - odom_pos_).norm();
+    if (std::isfinite(error) && error <= tracking_error_radius_)
+      return false;
+
+    std::ostringstream reason;
+    reason << std::fixed << std::setprecision(3);
+    if (std::isfinite(error))
+      reason << "Tracking error of " << error << " m exceeded the " << tracking_error_radius_ << " m limit.";
+    else
+      reason << "The trajectory reference is invalid.";
+    reason << " Goal canceled. Holding the measured position.";
+    std::string message;
+    if (!stopAndHold(message, reason.str()))
+      return false;
+    // The server owns the newly published hold. Neither the failed spline
+    // nor that hold may seed a later mission. Keep trajectory IDs monotonic.
+    local.start_time_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
+    progress_window_start_ = {};
+    optional_replan_ = watchdog_replan_ = false;
+    RCLCPP_ERROR(node_->get_logger(), "%s", reason.str().c_str());
+    return true;
+  }
+
+  bool EGOReplanFSM::stopAndHold(std::string &message, const std::string &reason)
   {
     if (!px4_offboard_.ready() || !hasFreshHoldOdometry())
     {
@@ -2030,7 +2070,6 @@ namespace ego_planner
       return false;
     }
 
-    const std::string reason = "Canceled by EGO stop request.";
     recovering_ = false;
     escape_end_.reset();
     {
@@ -2310,7 +2349,7 @@ namespace ego_planner
     exec_timer_->cancel(); // To avoid blockage
     refreshOdometry();
     px4_offboard_.poll();
-    if (processStopRequests())
+    if (processStopRequests() || cancelIfTrackingLost())
     {
       exec_timer_->reset();
       return;
@@ -2727,6 +2766,7 @@ namespace ego_planner
     auto map = planner_manager_->grid_map_;
     
     px4_offboard_.poll();
+    if (cancelIfTrackingLost()) return;
     if (recovering_ || (have_odom_ && have_target_ && px4_offboard_.ready() &&
         inflationStart(map, odom_pos_))) {
       handleEscape();

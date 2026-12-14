@@ -249,7 +249,9 @@ namespace ego_planner
     using StopReply = std::function<void(const std_srvs::srv::Trigger::Response &)>;
     void enqueueStop(StopReply reply);
     bool processStopRequests();
-    bool stopAndHold(std::string &message);
+    double tracking_error_radius_ = 0.65;
+    bool cancelIfTrackingLost();
+    bool stopAndHold(std::string &message, const std::string &reason = "Canceled by EGO stop request.");
     void publishGoalHeartbeat();
 
     rclcpp::CallbackGroup::SharedPtr goal_input_group_;
