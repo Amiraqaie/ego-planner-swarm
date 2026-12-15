@@ -1,4 +1,5 @@
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <iostream>
 
@@ -10,6 +11,16 @@ int main(int argc, char **argv)
 {
   rclcpp::init(argc, argv);
   auto node = std::make_shared<rclcpp::Node>("ego_planner_node");
+  auto log_mode_sub = node->create_subscription<std_msgs::msg::String>(
+    "/ngd/log_mode", rclcpp::QoS(1).reliable().transient_local(),
+    [node](std_msgs::msg::String::ConstSharedPtr msg) {
+      if (msg->data != "normal" && msg->data != "verbose") return;
+      const auto level = msg->data == "verbose" ? rclcpp::Logger::Level::Debug : rclcpp::Logger::Level::Info;
+      auto logger = node->get_logger();
+      logger.set_level(level);
+      rclcpp::get_logger("ego_planner").set_level(level);
+      RCLCPP_INFO(logger, "[LOG_MODE_CHANGED] mode=%s", msg->data.c_str());
+    });
 
   EGOReplanFSM rebo_replan;
 
