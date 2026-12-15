@@ -588,6 +588,11 @@ namespace ego_planner
                   reason, static_cast<int>(exec_state_), waypoint_queue_.size());
       return;
     }
+    if (staged_next_)
+    {
+      reportGoal(*goal, GoalStatus::REJECTED, "Trav owns the replaceable next waypoint; cancel it before manual queueing.");
+      return;
+    }
     const size_t preparing = pending_global_goal_ && pending_global_goal_->via &&
         !pending_global_goal_->reroute ? 1 : 0;
     if (waypoint_queue_.size() + preparing >= static_cast<size_t>(max_pending_waypoints_))
@@ -748,6 +753,8 @@ namespace ego_planner
 
   void EGOReplanFSM::clearWaypointQueue(const std::string &reason)
   {
+    // Clear the owned in-progress job as well as its FIFO entry.
+    cancelStagedWaypoint(reason);
     for (const auto &goal : waypoint_queue_)
       reportGoal(goal, GoalStatus::CANCELED, reason);
     waypoint_queue_.clear();
@@ -1418,6 +1425,8 @@ namespace ego_planner
 
     if (!request.reroute)
     {
+      // A locked stage entering standalone flight is no longer replaceable.
+      if (isStaged(request.reported_goal)) resetStagedWaypoint();
       if (active_reported_goal_)
         finishReportedGoal(GoalStatus::CANCELED, "Replaced by a newer goal.");
       active_reported_goal_ = request.reported_goal;
