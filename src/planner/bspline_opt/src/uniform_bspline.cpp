@@ -1,4 +1,5 @@
 #include "bspline_opt/uniform_bspline.h"
+#include <rclcpp/rclcpp.hpp>
 
 namespace ego_planner
 {
@@ -151,7 +152,7 @@ namespace ego_planner
       {
 
         if (show)
-          cout << "[Check]: Infeasible vel " << i << " :" << vel.transpose() << endl;
+          RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"),"[VELOCITY_VIOLATION] cp=%d vx_mps=%.6f vy_mps=%.6f vz_mps=%.6f",i,vel(0),vel(1),vel(2));
         fea = false;
 
         for (int j = 0; j < dimension; ++j)
@@ -177,7 +178,7 @@ namespace ego_planner
       {
 
         if (show)
-          cout << "[Check]: Infeasible acc " << i << " :" << acc.transpose() << endl;
+          RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"),"[ACCELERATION_VIOLATION] cp=%d ax_mps2=%.6f ay_mps2=%.6f az_mps2=%.6f",i,acc(0),acc(1),acc(2));
         fea = false;
 
         for (int j = 0; j < dimension; ++j)
@@ -214,19 +215,19 @@ namespace ego_planner
   {
     if (ts <= 0)
     {
-      cout << "[B-spline]:time step error." << endl;
+      RCLCPP_ERROR(rclcpp::get_logger("ego_planner_node"),"[SPLINE_INVALID] time step");
       return;
     }
 
     if (point_set.size() <= 3)
     {
-      cout << "[B-spline]:point set have only " << point_set.size() << " points." << endl;
+      RCLCPP_ERROR(rclcpp::get_logger("ego_planner_node"),"[SPLINE_INVALID] point_count=%zu",point_set.size());
       return;
     }
 
     if (start_end_derivative.size() != 4)
     {
-      cout << "[B-spline]:derivatives error." << endl;
+      RCLCPP_ERROR(rclcpp::get_logger("ego_planner_node"),"[SPLINE_INVALID] derivatives");
     }
 
     int K = point_set.size();
