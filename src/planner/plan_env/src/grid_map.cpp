@@ -159,11 +159,8 @@ void GridMap::initMap(rclcpp::Node::SharedPtr node)
   mp_.min_occupancy_log_ = logit(mp_.p_occ_);
   mp_.unknown_flag_ = 0.01;
 
-  cout << "hit: " << mp_.prob_hit_log_ << endl;
-  cout << "miss: " << mp_.prob_miss_log_ << endl;
-  cout << "min log: " << mp_.clamp_min_log_ << endl;
-  cout << "max: " << mp_.clamp_max_log_ << endl;
-  cout << "thresh log: " << mp_.min_occupancy_log_ << endl;
+  RCLCPP_INFO(node_->get_logger(),"[MAP_CONFIG] hit_log=%.3f miss_log=%.3f min_log=%.3f max_log=%.3f threshold_log=%.3f",
+      mp_.prob_hit_log_,mp_.prob_miss_log_,mp_.clamp_min_log_,mp_.clamp_max_log_,mp_.min_occupancy_log_);
 
   if (usesOctomapBounds())
   {
@@ -844,7 +841,10 @@ void GridMap::projectDepthImage()
         proj_pt = camera_r * proj_pt + md_.camera_pos_;
 
         if (u == 320 && v == 240)
-          std::cout << "depth: " << depth << std::endl;
+          {
+            static thread_local rclcpp::Clock log_clock(RCL_STEADY_TIME);
+            RCLCPP_DEBUG_THROTTLE(node_->get_logger(),log_clock,2000,"[DEPTH_DEBUG] depth=%f",static_cast<double>(depth));
+          }
         md_.proj_points_[md_.proj_points_cnt++] = proj_pt;
       }
     }
@@ -1680,7 +1680,10 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstPtr &img)
 
   if (!mp_.full_map_updates_ && !md_.has_odom_)
   {
-    std::cout << "no odom!" << std::endl;
+    {
+      static thread_local rclcpp::Clock log_clock(RCL_STEADY_TIME);
+      RCLCPP_WARN_THROTTLE(node_->get_logger(),log_clock,30000,"[WAITING_FOR_INPUT] odometry unavailable");
+    }
     return;
   }
 
