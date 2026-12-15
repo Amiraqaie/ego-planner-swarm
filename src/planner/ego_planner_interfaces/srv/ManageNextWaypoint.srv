@@ -1,0 +1,10 @@
+# Manage one replaceable continuation owned by the exact active goal.
+uint8 STAGE=0
+uint8 LOCK=1
+uint8 CANCEL=2
+uint8 operation
+geometry_msgs/PoseStamped active_goal
+geometry_msgs/PoseStamped next_goal
+---
+bool accepted
+string message
