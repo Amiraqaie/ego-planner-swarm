@@ -409,7 +409,8 @@ namespace ego_planner
   {
     bspline_optimizer_->setGlobalTrackingReference({});
     static int count = 0;
-    printf("\033[47;30m\n[drone %d replan %d]==============================================\033[0m\n", pp_.drone_id, count++);
+    const int replan_count = count++;
+    RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"), "[REPLAN_STARTED] drone_id=%d replan=%d", pp_.drone_id, replan_count);
 
     if (grid_map_->searchCanceled())
       return false;
@@ -418,7 +419,7 @@ namespace ego_planner
     if ((start_pt - local_target_pt).norm() < min_local_plan_distance)
     {
       local_planning_failure_ = "Local target is within 0.20 m of the planning start.";
-      cout << "Close to goal" << endl;
+      RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"), "[GOAL_NEAR] local target near start");
       continous_failures_count_++;
       return false;
     }
@@ -723,7 +724,7 @@ namespace ego_planner
       bspline_optimizer_->setProgressReference(forward/distance,progress_target,local_progress_horizon_,local_progress_weight_);
       note("[PROGRESS] Soft forward target="+std::to_string(progress_target)+" m over "+std::to_string(local_progress_horizon_)+" s.");
     } else bspline_optimizer_->setProgressReference(Eigen::Vector3d::Zero(),0,local_progress_horizon_,0);
-    const auto tracking_logger = rclcpp::get_logger("ego_planner.global_tracking");
+    const auto tracking_logger = rclcpp::get_logger("ego_planner_node");
     const char *tracking_reason = "disabled by configuration";
     vector<Eigen::Vector3d> tracking_reference;
     if (bspline_optimizer_->globalTrackingEnabled())
@@ -778,8 +779,7 @@ namespace ego_planner
       {
         // cout << "enter" << endl;
         std::vector<ControlPoints> trajs = bspline_optimizer_->distinctiveTrajs(segments);
-        cout << "\033[1;33m"
-             << "multi-trajs=" << trajs.size() << "\033[1;0m" << endl;
+        RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"), "[CANDIDATES] count=%zu",trajs.size());
 
         double final_cost, min_cost = 999999.0;
         for (int i = trajs.size() - 1; i >= 0; i--)
@@ -787,7 +787,7 @@ namespace ego_planner
           if (bspline_optimizer_->BsplineOptimizeTrajRebound(ctrl_pts_temp, final_cost, trajs[i], ts))
           {
 
-            cout << "traj " << trajs.size() - i << " success." << endl;
+            RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"), "[CANDIDATE_RESULT] index=%zu success=1",trajs.size()-i);
 
             flag_step_1_success = true;
             if (final_cost < min_cost)
@@ -804,7 +804,7 @@ namespace ego_planner
           }
           else
           {
-            cout << "traj " << trajs.size() - i << " failed." << endl;
+            RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"), "[CANDIDATE_RESULT] index=%zu success=0",trajs.size()-i);
           }
         }
 
@@ -824,7 +824,7 @@ namespace ego_planner
 
       if (grid_map_->searchCanceled())
         return false;
-      cout << "plan_success=" << flag_step_1_success << endl;
+      RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"), "[OPTIMIZATION_RESULT] success=%d", static_cast<int>(flag_step_1_success));
       if (!flag_step_1_success)
       {
         const bool guide_failed = bspline_optimizer_->replanDiagnostics().local_failures > 0;
@@ -890,7 +890,7 @@ namespace ego_planner
           note("Local candidate rejected; refinement or final hard feasibility check failed.");
           if (!local_astar_seed)
             return retryWithLocalAstar();
-          printf("\033[34mThis refined trajectory hits obstacles. It doesn't matter if appeares occasionally. But if continously appearing, Increase parameter \"lambda_fitness\".\n\033[0m");
+          RCLCPP_WARN(rclcpp::get_logger("ego_planner_node"), "[CANDIDATE_REJECTED] refined trajectory intersects obstacles");
           continous_failures_count_++;
           return false;
         }
@@ -901,7 +901,7 @@ namespace ego_planner
         if (print_once)
         {
           print_once = false;
-          RCLCPP_ERROR(rclcpp::get_logger("ego_planner"), "IN SWARM MODE, REFINE DISABLED!");
+          RCLCPP_ERROR(rclcpp::get_logger("ego_planner_node"), "IN SWARM MODE, REFINE DISABLED!");
         }
       }
 
@@ -936,7 +936,7 @@ namespace ego_planner
     }
     if(!quality_diagnostic.empty()) {
       note("[QUALITY/LOCAL] "+quality_diagnostic);
-      RCLCPP_INFO(rclcpp::get_logger("ego_planner.quality"),"%s",quality_diagnostic.c_str());
+      RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"),"%s",quality_diagnostic.c_str());
     }
 
     if (bspline_optimizer_->hasGlobalTrackingReference())
@@ -958,7 +958,7 @@ namespace ego_planner
                                          pos.evaluateDeBoorT(0.0);
     const char *seed_name = local_astar_seed ? "local A*" :
         route_seed ? "global spline geometry" : polynomial_seed ? "original polynomial" : "previous spline";
-    RCLCPP_INFO(rclcpp::get_logger("ego_planner.seed"),
+    RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"),
         "Seed=%s duration=%.3fs first_second=%.3fm local_astar=%u reused_guides=%u",
         seed_name,
         duration, displacement.norm(), diagnostics.local_attempts, diagnostics.reuse_successes);
@@ -1009,7 +1009,8 @@ namespace ego_planner
     count_success++;
 
     // cout << "total time:\033[42m" << (t_init + t_opt + t_refine).toSec() << "\033[0m,optimize:" << (t_init + t_opt).toSec() << ",refine:" << t_refine.toSec() << ",avg_time=" << sum_time / count_success << endl;
-    cout << "total time:\033[42m" << (t_init + t_opt + t_refine).seconds() << "\033[0m,optimize:" << (t_init + t_opt).seconds() << ",refine:" << t_refine.seconds() << ",avg_time=" << sum_time / count_success << endl;
+    RCLCPP_INFO(rclcpp::get_logger("ego_planner_node"), "[REPLAN_COMPLETED] total_ms=%.3f optimize_ms=%.3f refine_ms=%.3f average_s=%.6f",
+        (t_init+t_opt+t_refine).seconds()*1000.0,(t_init+t_opt).seconds()*1000.0,t_refine.seconds()*1000.0,static_cast<double>(sum_time/count_success));
 
     // success. YoY
     continous_failures_count_ = 0;
@@ -1269,7 +1270,7 @@ namespace ego_planner
     const auto start = Clock::now();
     const bool adaptive = global_spline_adaptive_enabled_;
     const bool dense_seed = fit == GlobalTrajData::SplineFit::AdaptiveFallback;
-    const auto logger = rclcpp::get_logger("ego_planner.global_spline");
+    const auto logger = rclcpp::get_logger("ego_planner_node");
     const auto reject = [&](const char *reason) {
       failure = reason;
       RCLCPP_WARN(logger, "Global spline candidate rejected: %s (%.3f ms)",
@@ -1365,7 +1366,7 @@ namespace ego_planner
       sampled.push_back(points[edge - 1] + u * (points[edge] - points[edge - 1]));
     }
     sampled.push_back(points.back());
-    RCLCPP_INFO(logger, "Global spline seed: route=%.3fm samples=%d requested=%.0f cap=%d adaptive=%d dense=%d",
+    RCLCPP_DEBUG(logger, "Global spline seed: route=%.3fm samples=%d requested=%.0f cap=%d adaptive=%d dense=%d",
                 arc.back(), samples, count, cap, adaptive, dense_seed);
     if (Clock::now() >= deadline)
       return reject("budget expired before parameterization");
@@ -1561,7 +1562,7 @@ namespace ego_planner
     if(!quality_diagnostic.empty())
       global_diagnostics_.push_back("[QUALITY/GLOBAL/FALLBACK] "+quality_diagnostic+"; intentional edge-junction stops retained");
     route.setGlobalSpline(spline, GlobalTrajData::SplineFit::ConservativeFallback);
-    RCLCPP_INFO(rclcpp::get_logger("ego_planner.global_spline"),
+    RCLCPP_INFO(rclcpp::get_logger("ego_planner_node"),
                 "Conservative global B-spline accepted: edges=%zu controls=%zu duration=%.3fs",
                 points.size() - 1, controls.size(), duration);
     return true;
@@ -1870,7 +1871,7 @@ namespace ego_planner
       else
       {
         failure = "no connected A* route through known free space";
-        RCLCPP_WARN(rclcpp::get_logger("ego_planner.global_spline"), "%s", failure.c_str());
+        RCLCPP_WARN(rclcpp::get_logger("ego_planner_node"), "%s", failure.c_str());
       }
     }
     else
