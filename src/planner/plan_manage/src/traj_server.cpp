@@ -1,5 +1,6 @@
 #include "bspline_opt/uniform_bspline.h"
 #include "nav_msgs/msg/odometry.hpp"
+#include "geometry_msgs/msg/point_stamped.hpp"
 #include "traj_utils/msg/bspline.hpp"
 #include "quadrotor_msgs/msg/position_command.hpp"
 #include "std_msgs/msg/empty.hpp"
@@ -28,6 +29,9 @@ rclcpp::Publisher<quadrotor_msgs::msg::PositionCommand>::SharedPtr pos_cmd_pub;
 bool execution_diagnostics_enabled_=true;
 rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr active_path_pub;
 visualization_msgs::msg::Marker active_path_marker;
+rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr local_endpoint_eta_pub;
+std::optional<Eigen::Vector3d> moving_spline_endpoint;
+std::chrono::steady_clock::time_point last_eta_publish{};
 
 quadrotor_msgs::msg::PositionCommand cmd;
 double pos_gain[3] = {0, 0, 0};
@@ -150,8 +154,19 @@ void publishActivePath()
   active_path_pub->publish(active_path_marker);
 }
 
+// The stamp is the predicted absolute SYSTEM_TIME arrival at the point.
+// An empty frame invalidates the estimate; volatile best-effort, no backpressure.
+void invalidateLocalEndpointEta()
+{
+  last_eta_publish = {};
+  if (local_endpoint_eta_pub)
+    local_endpoint_eta_pub->publish(geometry_msgs::msg::PointStamped{});
+}
+
 void clearTrajectory()
 {
+  moving_spline_endpoint.reset();
+  invalidateLocalEndpointEta();
   if (receive_traj_)
   {
     active_path_marker.action = visualization_msgs::msg::Marker::DELETE;
@@ -211,6 +226,13 @@ void activateTrajectory(const traj_utils::msg::Bspline::ConstPtr &msg,
       last_yaw_ = *fixed_hold_yaw;
       last_yaw_dot_ = 0.0;
     }
+  }
+  moving_spline_endpoint.reset();
+  invalidateLocalEndpointEta();
+  if (!fixed_hold_yaw && traj_[1].getMaxControlPointNorm() > 1e-8)
+  {
+    const Eigen::Vector3d endpoint = traj_[0].evaluateDeBoorT(traj_duration_);
+    if (endpoint.allFinite()) moving_spline_endpoint = endpoint;
   }
   receive_traj_ = true;
   publishActivePath();
@@ -536,7 +558,27 @@ void cmdCallback()
   }
 
   if (!px4_offboard_.publishIfCurrent(offboard_generation, true, [&] { pos_cmd_pub->publish(cmd); }))
+  {
     px4_offboard_.poll();
+    return;
+  }
+  // Publish read-only timing after the accepted position command, at most 10 Hz.
+  const auto eta_now = SteadyClock::now();
+  if (local_endpoint_eta_pub && eta_now-last_eta_publish >= std::chrono::milliseconds(100))
+  {
+    last_eta_publish = eta_now;
+    geometry_msgs::msg::PointStamped estimate;
+    if (!scan_hold && !fixed_hold_yaw && moving_spline_endpoint && freshOdometry() &&
+        px4_offboard_.ready() && std::isfinite(t_cur) && t_cur >= 0.0)
+    {
+      estimate.header.frame_id = "map";
+      estimate.header.stamp = start_time_ + rclcpp::Duration::from_seconds(traj_duration_);
+      estimate.point.x = moving_spline_endpoint->x();
+      estimate.point.y = moving_spline_endpoint->y();
+      estimate.point.z = moving_spline_endpoint->z();
+    }
+    local_endpoint_eta_pub->publish(estimate);
+  }
 }
 
 int main(int argc, char **argv)
@@ -562,6 +604,8 @@ int main(int argc, char **argv)
   active_path_marker.scale.x = 0.075;
   active_path_marker.color.r = 1.0;
   active_path_marker.color.a = 1.0;
+  local_endpoint_eta_pub = node->create_publisher<geometry_msgs::msg::PointStamped>(
+      "/ego/local_endpoint_eta", rclcpp::QoS(1).best_effort());
   px4_offboard_.init(*node, cancelOffboardGoal);
 
   auto bspline_sub = node->create_subscription<traj_utils::msg::Bspline>(
