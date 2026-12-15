@@ -223,7 +223,7 @@ namespace ego_planner
           if (RichInfoSegs[i].first.base_point[j].size() != 1)
           {
             cout << "RichInfoSegs[" << i << "].first.base_point[" << j << "].size()=" << RichInfoSegs[i].first.base_point[j].size() << endl;
-            RCLCPP_ERROR(rclcpp::get_logger("distinctiveTrajs"), "Wrong number of base_points!!! Should not be happen!.");
+            RCLCPP_ERROR(rclcpp::get_logger("ego_planner_node"), "Wrong number of base_points!!! Should not be happen!.");
 
             cout << setprecision(5);
             cout << "cps_" << endl;
@@ -233,7 +233,7 @@ namespace ego_planner
             {
               if (cps_.base_point[temp_i].size() > 1 && cps_.base_point[temp_i].size() < 1000)
               {
-                RCLCPP_ERROR(rclcpp::get_logger("distinctiveTrajs"), "Should not happen!!!");
+                RCLCPP_ERROR(rclcpp::get_logger("ego_planner_node"), "Should not happen!!!");
                 cout << "######" << cps_.points.col(temp_i).transpose() << endl;
                 for (size_t temp_j = 0; temp_j < cps_.base_point[temp_i].size(); temp_j++)
                   cout << "      " << cps_.base_point[temp_i][temp_j].transpose() << " @ " << cps_.direction[temp_i][temp_j].transpose() << endl;
@@ -285,7 +285,7 @@ namespace ego_planner
             // 如果找不到则删除这一段
             if (l > l_upbound)
             {
-              RCLCPP_WARN(rclcpp::get_logger("distinctiveTrajs"), "Can't find the new base points at the opposite within the threshold. i=%d, j=%d", i, j);
+              RCLCPP_WARN(rclcpp::get_logger("ego_planner_node"), "Can't find the new base points at the opposite within the threshold. i=%d, j=%d", i, j);
 
               segments.erase(segments.begin() + i);
               RichInfoSegs.erase(RichInfoSegs.begin() + i);
@@ -304,7 +304,7 @@ namespace ego_planner
           // 基点和控制点太近则删除这一段
           else
           {
-            RCLCPP_WARN(rclcpp::get_logger("distinctiveTrajs"), "base_point and control point are too close!");
+            RCLCPP_WARN(rclcpp::get_logger("ego_planner_node"), "base_point and control point are too close!");
             cout << "base_point=" << RichInfoSegs[i].first.base_point[j][0].transpose() << " control point=" << RichInfoSegs[i].first.points.col(j).transpose() << endl;
 
             segments.erase(segments.begin() + i);
@@ -364,7 +364,7 @@ namespace ego_planner
           }
           if (l > l_upbound)
           {
-            RCLCPP_WARN(rclcpp::get_logger("distinctiveTrajs"), 
+            RCLCPP_WARN(rclcpp::get_logger("ego_planner_node"), 
                         "Can't find the new base points at the opposite within the threshold, 2. i=%d", i);
 
             segments.erase(segments.begin() + i);
@@ -380,7 +380,7 @@ namespace ego_planner
         }
         else
         {
-          RCLCPP_WARN(rclcpp::get_logger("distinctiveTrajs"), 
+          RCLCPP_WARN(rclcpp::get_logger("ego_planner_node"), 
                         "base_point and control point are too close!, 2");
           cout << "base_point=" << RichInfoSegs[i].first.base_point[0][0].transpose() << " control point=" << RichInfoSegs[i].first.points.col(0).transpose() << endl;
 
@@ -427,7 +427,7 @@ namespace ego_planner
         digit_id++;
         if (digit_id >= seg_upbound)
         {
-          RCLCPP_ERROR(rclcpp::get_logger("distinctiveTrajs"), 
+          RCLCPP_ERROR(rclcpp::get_logger("ego_planner_node"), 
                         "Should not happen!!! digit_id=%d, seg_upbound=%d", digit_id, seg_upbound);
           
         }
@@ -498,7 +498,7 @@ namespace ego_planner
         }
         else
         {
-          RCLCPP_ERROR(rclcpp::get_logger("distinctiveTrajs"), 
+          RCLCPP_ERROR(rclcpp::get_logger("ego_planner_node"), 
                     "Shold not happen!!!!, cp_id=%d, seg_id=%d, segments.front().first=%d, segments.back().second=%d, segments[seg_id].first=%d, segments[seg_id].second=%d",
                     cp_id, seg_id, segments.front().first, segments.back().second, segments[seg_id].first, segments[seg_id].second);
         }
@@ -1519,7 +1519,7 @@ namespace ego_planner
         }
         if (j < 0) // fail to get the obs free point
         {
-          RCLCPP_ERROR(rclcpp::get_logger("check_collision_and_rebound"), "ERROR! the drone is in obstacle. This should not happen.");
+          RCLCPP_ERROR(rclcpp::get_logger("ego_planner_node"), "ERROR! the drone is in obstacle. This should not happen.");
           in_id = 0;
         }
 
@@ -1535,7 +1535,7 @@ namespace ego_planner
         }
         if (j >= cps_.size) // fail to get the obs free point
         {
-          RCLCPP_WARN(rclcpp::get_logger("check_collision_and_rebound"), 
+          RCLCPP_WARN(rclcpp::get_logger("ego_planner_node"), 
                       "WARN! terminal point of the current trajectory is in obstacle, skip this planning.");
 
           force_stop_type_ = STOP_FOR_ERROR;
@@ -1562,7 +1562,7 @@ namespace ego_planner
 
       for (const auto &[first, last] : segment_ids)
         if (!assignCollisionGuide(cps_.points, first, last, first, last))
-          RCLCPP_DEBUG(rclcpp::get_logger("check_collision_and_rebound"), "No compatible collision guide");
+          RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"), "No compatible collision guide");
 
       force_stop_type_ = STOP_FOR_REBOUND;
       return true;
@@ -1719,7 +1719,7 @@ namespace ego_planner
           initControlPoints(cps_.points, false);
           new_lambda2_ *= 2; // 提高规避权重
 
-          printf("\033[32miter(+1)=%d,time(ms)=%5.3f, swarm too close, keep optimizing\n\033[0m", iter_num_, time_ms);
+          RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"), "[OPTIMIZATION_RETRY] iteration=%d compute_ms=%.3f reason=swarm_clearance",iter_num_,time_ms);
 
           continue;
         }
@@ -1731,7 +1731,7 @@ namespace ego_planner
         if (flag_occ && collision_time <= bspline_interval_)
         {
           rebound_failure_reason_ = "the trajectory starts in an obstacle";
-          RCLCPP_WARN(rclcpp::get_logger("rebound_optimize"),
+          RCLCPP_WARN(rclcpp::get_logger("ego_planner_node"),
                       "Trajectory starts in an obstacle, t=%f", collision_time);
           return false;
         }
@@ -1785,7 +1785,7 @@ namespace ego_planner
         // 如果没有检测到碰撞视为优化成功
         if (!flag_occ)
         {
-          printf("\033[32miter(+1)=%d,time(ms)=%5.3f,total_t(ms)=%5.3f,cost=%5.3f\n\033[0m", iter_num_, time_ms, total_time_ms, final_cost);
+          RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"), "[OPTIMIZATION_RESULT] iteration=%d compute_ms=%.3f total_ms=%.3f cost=%.3f",iter_num_,time_ms,total_time_ms,final_cost);
           success = true;
         }
         // 如果有碰撞则重新初始化
@@ -1795,7 +1795,7 @@ namespace ego_planner
           initControlPoints(cps_.points, false);
           new_lambda2_ *= 2;
 
-          printf("\033[32miter(+1)=%d,time(ms)=%5.3f, collided, keep optimizing\n\033[0m", iter_num_, time_ms);
+          RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"), "[OPTIMIZATION_RETRY] iteration=%d compute_ms=%.3f reason=collision",iter_num_,time_ms);
         }
       }
       // 如果优化被强制取消
@@ -1803,12 +1803,12 @@ namespace ego_planner
       {
         flag_force_return = true;
         rebound_times++;
-        cout << "iter=" << iter_num_ << ",time(ms)=" << time_ms << ",rebound." << endl;
+        RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"), "[REBOUND] iteration=%d compute_ms=%.3f",iter_num_,time_ms);
       }
       else
       {
         rebound_failure_reason_ = lbfgs::lbfgs_strerror(result);
-        RCLCPP_WARN(rclcpp::get_logger("rebound_optimize"), 
+        RCLCPP_WARN(rclcpp::get_logger("ego_planner_node"), 
                                         "Solver error. Return = %d, %s. Skip this planning.", result, lbfgs::lbfgs_strerror(result));
         // while (rclcpp::ok());
       }
@@ -1866,7 +1866,7 @@ namespace ego_planner
       }
       else
       {
-        RCLCPP_ERROR(rclcpp::get_logger("refine_optimize"), 
+        RCLCPP_ERROR(rclcpp::get_logger("ego_planner_node"), 
                                         "Solver error in refining!, return = %d, %s", result, lbfgs::lbfgs_strerror(result));
       }
 
@@ -1927,8 +1927,8 @@ namespace ego_planner
       }
     }
     const double spans = q.cols() - 3;
-    RCLCPP_INFO(rclcpp::get_logger("ego_planner.optimization"),
-        "%s cp=%ld duration=%.3fs compute=%.3fms min_clearance_capped=%.3fm "
+    RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"),
+        "[OPTIMIZATION_DEBUG] %s cp=%ld duration=%.3fs compute=%.3fms min_clearance_capped=%.3fm "
         "smooth/span=%.6g collision/span=%.6g clearance=%.6g feasibility/span=%.6g terminal=%.6g",
         label, static_cast<long>(q.cols()), duration, elapsed_ms, minimum,
         smoothness / spans, rebound_collision, clearance, feasibility / spans, terminal);
