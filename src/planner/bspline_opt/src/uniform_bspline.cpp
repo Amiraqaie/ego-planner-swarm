@@ -135,6 +135,7 @@ namespace ego_planner
 
   bool UniformBspline::checkFeasibility(double &ratio, bool show)
   {
+    static thread_local rclcpp::Clock log_clock(RCL_STEADY_TIME);
     bool fea = true;
 
     Eigen::MatrixXd P = control_points_;
@@ -152,7 +153,7 @@ namespace ego_planner
       {
 
         if (show)
-          RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"),"[VELOCITY_VIOLATION] cp=%d vx_mps=%.6f vy_mps=%.6f vz_mps=%.6f",i,vel(0),vel(1),vel(2));
+          RCLCPP_DEBUG_THROTTLE(rclcpp::get_logger("ego_planner_node"),log_clock,2000,"[VELOCITY_VIOLATION] cp=%d vx_mps=%.6f vy_mps=%.6f vz_mps=%.6f",i,vel(0),vel(1),vel(2));
         fea = false;
 
         for (int j = 0; j < dimension; ++j)
@@ -178,7 +179,7 @@ namespace ego_planner
       {
 
         if (show)
-          RCLCPP_DEBUG(rclcpp::get_logger("ego_planner_node"),"[ACCELERATION_VIOLATION] cp=%d ax_mps2=%.6f ay_mps2=%.6f az_mps2=%.6f",i,acc(0),acc(1),acc(2));
+          RCLCPP_DEBUG_THROTTLE(rclcpp::get_logger("ego_planner_node"),log_clock,2000,"[ACCELERATION_VIOLATION] cp=%d ax_mps2=%.6f ay_mps2=%.6f az_mps2=%.6f",i,acc(0),acc(1),acc(2));
         fea = false;
 
         for (int j = 0; j < dimension; ++j)
