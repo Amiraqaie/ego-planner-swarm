@@ -249,6 +249,11 @@ namespace ego_planner
       next_waypoint_sub_ = node_->create_subscription<GoalPose>(
           "/ego/next_waypoint", 1,
           [this](GoalPose::ConstSharedPtr goal) { queueNextWaypoint(std::move(goal)); });
+      staged_waypoint_service_ = node_->create_service<ManageNext>(
+          "/ego/manage_next_waypoint",
+          [this](ManageNext::Request::SharedPtr request, ManageNext::Response::SharedPtr response) {
+            manageNextWaypoint(*request, *response);
+          });
       cancel_next_waypoint_sub_ = node_->create_subscription<std_msgs::msg::Empty>(
           "/ego/cancel_next_waypoint", 1,
           [this](std_msgs::msg::Empty::ConstSharedPtr) { cancelNextWaypoint(); });
@@ -616,6 +621,106 @@ namespace ego_planner
     RCLCPP_INFO(node_->get_logger(), "Waypoint queued: size=%zu", waypoint_queue_.size());
   }
 
+  bool EGOReplanFSM::isStaged(const std::optional<GoalPose>& goal) const
+  {
+    return staged_next_ && goal && *staged_next_ == *goal;
+  }
+
+  void EGOReplanFSM::resetStagedWaypoint()
+  {
+    staged_parent_.reset();
+    staged_next_.reset();
+    staged_locked_ = false;
+  }
+
+  void EGOReplanFSM::cancelStagedWaypoint(const std::string &reason)
+  {
+    if (!staged_next_) return;
+    const auto old = *staged_next_;
+    waypoint_queue_.erase(std::remove(waypoint_queue_.begin(), waypoint_queue_.end(), old),
+                          waypoint_queue_.end());
+    if (pending_global_goal_ && !pending_global_goal_->reroute &&
+        isStaged(pending_global_goal_->reported_goal))
+    {
+      pending_global_goal_.reset();
+      prepared_continuation_.reset();
+      global_job_superseded_ = global_job_.valid();
+      std::lock_guard<std::mutex> lock(goal_input_mutex_);
+      if (global_cancel_) global_cancel_->store(true);
+    }
+    defer_continuation_until_arrival_ = false;
+    resetStagedWaypoint();
+    reportGoal(old, GoalStatus::CANCELED, reason);
+  }
+
+  void EGOReplanFSM::manageNextWaypoint(const ManageNext::Request &request,
+                                       ManageNext::Response &response)
+  {
+    const auto fail = [&](const char *reason) { response.message = reason; };
+    px4_offboard_.poll();
+    if (request.operation == ManageNext::Request::CANCEL)
+    {
+      if (staged_parent_ && *staged_parent_ == request.active_goal &&
+          isStaged(request.next_goal))
+        cancelStagedWaypoint("Trav replaceable continuation canceled.");
+      else { fail("No matching staged waypoint."); return; }
+      response.accepted = true;
+      response.message = "Canceled.";
+      return;
+    }
+    if (!px4_offboard_.ready() || recovering_ || !have_target_ ||
+        !active_reported_goal_ || *active_reported_goal_ != request.active_goal ||
+        (exec_state_ != EXEC_TRAJ && exec_state_ != REPLAN_TRAJ) ||
+        planner_manager_->global_data_.via_waypoint_)
+    { fail("Exact active flight is unavailable for staging."); return; }
+    if (request.operation == ManageNext::Request::LOCK)
+    {
+      if (!staged_parent_ || *staged_parent_ != request.active_goal ||
+          !isStaged(request.next_goal))
+      { fail("No matching staged waypoint to lock."); return; }
+      staged_locked_ = true;
+      response.accepted = true;
+      response.message = "Locked; continuation may now activate.";
+      RCLCPP_INFO(node_->get_logger(), "[TRAV_NEXT_LOCKED]");
+      return;
+    }
+    if (request.operation != ManageNext::Request::STAGE)
+    { fail("Unknown operation."); return; }
+    if (staged_locked_)
+    { fail("The current next waypoint is already locked."); return; }
+    const auto &p = request.next_goal.pose.position;
+    const Eigen::Vector3d target(p.x, p.y, p.z);
+    if (request.next_goal.header.frame_id != "map" || !target.allFinite() ||
+        (target-end_pt_).norm() < min_waypoint_separation_)
+    { fail("Invalid or too-close next waypoint."); return; }
+    // Never overwrite manual/other route entries or interfere with rerouting.
+    if (strict_route_active_ ||
+        std::any_of(waypoint_queue_.begin(), waypoint_queue_.end(),
+            [&](const GoalPose& goal){return !isStaged(goal);}) ||
+        (pending_global_goal_ && (pending_global_goal_->reroute ||
+                                 !isStaged(pending_global_goal_->reported_goal))))
+    { fail("An unrelated queue or planner request is active."); return; }
+    {
+      std::lock_guard<std::mutex> lock(goal_input_mutex_);
+      if (newest_goal_ || !pending_stops_.empty())
+      { fail("A primary goal or stop is pending."); return; }
+    }
+    if (isStaged(request.next_goal))
+    {
+      response.accepted = true;
+      response.message = "Already staged.";
+      return;
+    }
+    cancelStagedWaypoint("Trav replaced its staged next waypoint.");
+    staged_parent_ = request.active_goal;
+    staged_next_ = request.next_goal;
+    waypoint_queue_.push_back(request.next_goal);
+    reportGoal(request.next_goal, GoalStatus::QUEUED, "Trav replaceable next waypoint staged.");
+    response.accepted = true;
+    response.message = "Staged; activation gated until lock.";
+    RCLCPP_INFO(node_->get_logger(), "[TRAV_NEXT_STAGED] x=%.3f y=%.3f z=%.3f", p.x,p.y,p.z);
+  }
+
   void EGOReplanFSM::dispatchNextWaypoint()
   {
     if (waypoint_queue_.empty() || pending_global_goal_ || global_job_.valid() ||
@@ -624,6 +729,7 @@ namespace ego_planner
     const bool running = have_target_ && active_reported_goal_ &&
         (exec_state_ == EXEC_TRAJ || exec_state_ == REPLAN_TRAJ);
     const bool idle = !have_target_ && exec_state_ == WAIT_TARGET;
+    if (idle && isStaged(waypoint_queue_.front()) && !staged_locked_) return;
     if ((!running && !idle) || (running && defer_continuation_until_arrival_))
       return;
     if (idle)
@@ -645,6 +751,7 @@ namespace ego_planner
     for (const auto &goal : waypoint_queue_)
       reportGoal(goal, GoalStatus::CANCELED, reason);
     waypoint_queue_.clear();
+    resetStagedWaypoint();
     defer_continuation_until_arrival_ = false;
   }
 
@@ -1071,6 +1178,7 @@ namespace ego_planner
       if (now < next_handoff_attempt_ || exec_state_ == EMERGENCY_STOP)
         return;
       const auto request = *pending_global_goal_;
+      if (isStaged(request.reported_goal) && !staged_locked_) return;
       // Release a prepared outbound reference on measured arrival. Waiting
       // for the inbound spline to expire can leave the drone holding inside
       // the arrival radius for several seconds.
@@ -1313,6 +1421,7 @@ namespace ego_planner
       if (active_reported_goal_)
         finishReportedGoal(GoalStatus::CANCELED, "Replaced by a newer goal.");
       active_reported_goal_ = request.reported_goal;
+      if (isStaged(request.reported_goal)) resetStagedWaypoint();
       resetActiveGoalDistance();
     }
     reportLocalGoal(GoalStatus::GLOBAL_READY, "Global route passed validation. Checking the next segment for flight.");
@@ -1545,6 +1654,7 @@ namespace ego_planner
         reportGoal(active_reported_goal_, GoalStatus::CANCELED, "Replaced by validated native continuation.");
     }
     active_reported_goal_ = request.reported_goal;
+    if (isStaged(request.reported_goal)) resetStagedWaypoint();
     resetActiveGoalDistance();
     exact_global_goal_ = request.exact;
     joined_waypoint_route_ = true;
@@ -2572,6 +2682,8 @@ namespace ego_planner
                   passage_min_distance_ <= waypoint_passage_tolerance_ ?
                     "Odometry confirmed passage through this waypoint." :
                     missedWaypointDetail(passage_min_distance_));
+            if (staged_next_ && !staged_locked_)
+              cancelStagedWaypoint("Inbound trajectory ended before Trav locked its next waypoint.");
             const bool more_waypoints = !waypoint_queue_.empty() ||
                 (pending_global_goal_ && pending_global_goal_->via && !pending_global_goal_->reroute);
             const bool fresh_odom = have_odom_ && latest_odom_received_ &&
