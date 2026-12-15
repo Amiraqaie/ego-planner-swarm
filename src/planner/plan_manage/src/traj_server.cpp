@@ -5,6 +5,7 @@
 #include "std_msgs/msg/empty.hpp"
 #include "visualization_msgs/msg/marker.hpp"
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <ego_planner_interfaces/action/scan360.hpp>
 #include <ego_planner_interfaces/msg/goal_status.hpp>
@@ -15,6 +16,7 @@
 #include "std_msgs/msg/int64.hpp"
 #include "ego_planner/px4_offboard.h"
 
+static rclcpp::Logger execution_logger = rclcpp::get_logger("traj_server");
 rclcpp::Time time_last_(0, 0, RCL_SYSTEM_TIME);
 double odom_yaw_ = 0.0;
 bool reset_on_next_traj_ = true;               // true so the first trajectory also starts clean
@@ -221,7 +223,7 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
   // Legacy message fields stay for ROS interface compatibility only.
   if (msg->scheduled_handoff)
   {
-    RCLCPP_WARN(rclcpp::get_logger("traj_server"), "Future-time handoff is unsupported; ignoring legacy scheduled spline.");
+    RCLCPP_WARN(execution_logger, "Future-time handoff is unsupported; ignoring legacy scheduled spline.");
     return;
   }
   if (msg->traj_id < min_valid_traj_id_ || msg->traj_id <= traj_id_)
@@ -388,9 +390,9 @@ void cmdCallback()
     if(execution_diagnostics_enabled_) {
       static auto last=SteadyClock::time_point{};
       const auto now=SteadyClock::now();
-      if(now-last>=std::chrono::seconds(2)) {
+      if(now-last>=std::chrono::seconds(5)) {
         last=now;
-        RCLCPP_INFO(rclcpp::get_logger("traj_server"),"[EXECUTION] mode=%s; no command published",
+        RCLCPP_INFO(execution_logger,"[STATUS] mode=%s; no command published",
                     px4_offboard_.ready()?"NO_TRAJECTORY":"OFFBOARD_UNAVAILABLE");
       }
     }
@@ -519,13 +521,13 @@ void cmdCallback()
     static Eigen::Vector3d last_cmd=Eigen::Vector3d::Zero(), last_meas=Eigen::Vector3d::Zero();
     static bool last_fresh=false;
     const auto now=SteadyClock::now();
-    if(now-last>=std::chrono::seconds(1)) {
+    if(now-last>=std::chrono::seconds(5)) {
       const bool fresh=freshOdometry();
       const bool prior=last!=SteadyClock::time_point{};
       const char *mode=scan_hold?"SCAN_HOLD":fixed_hold_yaw?"STOP_HOLD":t_cur>=traj_duration_?"ENDPOINT_HOLD":
           traj_[1].getMaxControlPointNorm()<1e-8?"CONSTANT_SPLINE_HOLD":"ACTIVE_SPLINE";
-      RCLCPP_INFO(rclcpp::get_logger("traj_server"),
-          "[EXECUTION] id=%lld mode=%s elapsed=%.3f remaining=%.3f speed=%.5f measured_speed=%.5f tracking_error=%.4f cmd_displacement=%.4f measured_displacement=%.4f",
+      RCLCPP_INFO(execution_logger,
+          "[STATUS] id=%lld mode=%s elapsed=%.3f remaining=%.3f speed=%.5f measured_speed=%.5f tracking_error=%.4f cmd_displacement=%.4f measured_displacement=%.4f",
           static_cast<long long>(traj_id_),mode,t_cur,scan_hold?0.:std::max(0.,traj_duration_-t_cur),
           vel.norm(),fresh?odom_speed:-1.,fresh?(pos-odom_position).norm():-1.,
           prior?(pos-last_cmd).norm():-1.,prior&&fresh&&last_fresh?(odom_position-last_meas).norm():-1.);
@@ -541,6 +543,15 @@ int main(int argc, char **argv)
 {
   rclcpp::init(argc, argv);
   auto node = rclcpp::Node::make_shared("traj_server");
+  execution_logger = node->get_logger();
+  auto log_mode_sub = node->create_subscription<std_msgs::msg::String>(
+    "/ngd/log_mode", rclcpp::QoS(1).reliable().transient_local(),
+    [node](std_msgs::msg::String::ConstSharedPtr msg) {
+      if (msg->data != "normal" && msg->data != "verbose") return;
+      auto logger = node->get_logger();
+      logger.set_level(msg->data == "verbose" ? rclcpp::Logger::Level::Debug : rclcpp::Logger::Level::Info);
+      RCLCPP_INFO(logger, "[LOG_MODE_CHANGED] mode=%s", msg->data.c_str());
+    });
   execution_diagnostics_enabled_=node->declare_parameter("traj_server/execution_diagnostics_enabled",true);
   active_path_pub = node->create_publisher<visualization_msgs::msg::Marker>(
       "optimal_list", rclcpp::QoS(1).transient_local());
@@ -635,7 +646,7 @@ int main(int argc, char **argv)
 
   rclcpp::sleep_for(std::chrono::seconds(1));
 
-  RCLCPP_WARN(node->get_logger(), "[Traj server]: ready.");
+  RCLCPP_INFO(node->get_logger(), "[READY] trajectory server ready.");
 
   rclcpp::spin(node);
   px4_offboard_.stop();
