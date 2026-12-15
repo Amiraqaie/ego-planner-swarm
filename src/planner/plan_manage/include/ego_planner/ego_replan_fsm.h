@@ -7,6 +7,7 @@
 #include <mutex>
 #include <thread>
 #include "ego_planner_interfaces/msg/goal_status.hpp"
+#include "ego_planner_interfaces/srv/manage_next_waypoint.hpp"
 #include <optional>
 #include <deque>
 #include <limits>
@@ -189,6 +190,14 @@ namespace ego_planner
     std::optional<GoalPose> waypoint_being_passed_;
     bool joined_waypoint_route_ = false;
     std::deque<GoalPose> waypoint_queue_;
+    using ManageNext = ego_planner_interfaces::srv::ManageNextWaypoint;
+    std::optional<GoalPose> staged_parent_, staged_next_;
+    bool staged_locked_ = false;
+    rclcpp::Service<ManageNext>::SharedPtr staged_waypoint_service_;
+    void manageNextWaypoint(const ManageNext::Request &request, ManageNext::Response &response);
+    void cancelStagedWaypoint(const std::string &reason);
+    bool isStaged(const std::optional<GoalPose>& goal) const;
+    void resetStagedWaypoint();
     bool defer_continuation_until_arrival_ = false;
     void deferContinuation(const GlobalRequest &request, const std::string &reason);
     bool strict_route_waypoint_order_ = true;
