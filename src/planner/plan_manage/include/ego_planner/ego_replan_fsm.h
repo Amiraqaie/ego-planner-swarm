@@ -252,7 +252,7 @@ namespace ego_planner
     void previewLoop();
     void refreshPreviewContext();
     PreviewContext livePreviewContext() const;
-    void enqueueGoal(GoalPose::ConstSharedPtr goal);
+    void enqueueGoal(GoalPose::ConstSharedPtr goal, bool handoff = false);
     void enqueueRoute(nav_msgs::msg::Path::ConstSharedPtr route);
     void processLatestGoal();
     using StopReply = std::function<void(const std_srvs::srv::Trigger::Response &)>;
@@ -292,7 +292,8 @@ namespace ego_planner
     rclcpp::TimerBase::SharedPtr exec_timer_, safety_timer_;
 
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr waypoint_sub_;
-    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr waypoint_3d_sub_;
+    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr waypoint_3d_sub_, floor_handoff_sub_;
+    int64_t last_stop_ns_ = 0;  // protected by goal_input_mutex_
     rclcpp::Subscription<GoalPose>::SharedPtr next_waypoint_sub_;
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr route_sub_;
     rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr cancel_next_waypoint_sub_;

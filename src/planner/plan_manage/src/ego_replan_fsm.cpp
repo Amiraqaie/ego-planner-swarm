@@ -241,7 +241,11 @@ namespace ego_planner
       rclcpp::SubscriptionOptions goal_options;
       goal_options.callback_group = goal_input_group_;
       waypoint_3d_sub_ = node_->create_subscription<GoalPose>(
-          goal_3d_topic, 1, std::bind(&EGOReplanFSM::enqueueGoal, this, std::placeholders::_1),
+          goal_3d_topic, 1, [this](GoalPose::ConstSharedPtr goal) { enqueueGoal(goal); },
+          goal_options);
+      floor_handoff_sub_ = node_->create_subscription<GoalPose>(
+          "/ego/floor_handoff_pose", 1,
+          [this](GoalPose::ConstSharedPtr goal) { enqueueGoal(goal, true); },
           goal_options);
       route_sub_ = node_->create_subscription<nav_msgs::msg::Path>(
           "/ego/route", 1, std::bind(&EGOReplanFSM::enqueueRoute, this, std::placeholders::_1),
@@ -462,7 +466,7 @@ namespace ego_planner
     preview_context_ = std::move(next);
   }
 
-  void EGOReplanFSM::enqueueGoal(GoalPose::ConstSharedPtr goal)
+  void EGOReplanFSM::enqueueGoal(GoalPose::ConstSharedPtr goal, bool handoff)
   {
     const auto & p = goal->pose.position;
     if (goal->header.frame_id != "map" || !std::isfinite(p.x) ||
@@ -473,6 +477,17 @@ namespace ego_planner
     }
 
     std::lock_guard<std::mutex> lock(goal_input_mutex_);
+    // A service request can overtake a goal on a different DDS channel.
+    // Only the moving floor handoff uses a SYSTEM_TIME send timestamp.
+    if (handoff) {
+      const auto sent = int64_t(goal->header.stamp.sec) * 1000000000LL + goal->header.stamp.nanosec;
+      const auto now = rclcpp::Clock().now().nanoseconds();
+      if (!pending_stops_.empty() || sent <= last_stop_ns_ || sent > now ||
+          now - sent > 250000000LL) {
+        reportGoal(*goal, GoalStatus::REJECTED, "Expired floor handoff or stop pending.");
+        return;
+      }
+    }
     if (newest_goal_)
       reportGoal(*newest_goal_, GoalStatus::CANCELED, "Replaced by a newer goal.");
     for (const auto &queued : newest_route_tail_)
@@ -2117,6 +2132,7 @@ namespace ego_planner
   void EGOReplanFSM::enqueueStop(StopReply reply)
   {
     std::lock_guard<std::mutex> lock(goal_input_mutex_);
+    last_stop_ns_ = rclcpp::Clock().now().nanoseconds();
     pending_stops_.push_back(std::move(reply));
     // Interrupt a running local optimization. The FSM thread owns the hold publication.
     local_cancel_->store(true);

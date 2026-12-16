@@ -7,6 +7,7 @@
 #include "visualization_msgs/msg/marker.hpp"
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <ego_planner_interfaces/action/scan360.hpp>
 #include <ego_planner_interfaces/msg/goal_status.hpp>
@@ -30,6 +31,9 @@ bool execution_diagnostics_enabled_=true;
 rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr active_path_pub;
 visualization_msgs::msg::Marker active_path_marker;
 rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr local_endpoint_eta_pub;
+using AltitudeProfile = std_msgs::msg::Float64MultiArray;
+rclcpp::Publisher<AltitudeProfile>::SharedPtr altitude_pub;
+double spline_speed_bound = 0.;
 std::optional<Eigen::Vector3d> moving_spline_endpoint;
 std::chrono::steady_clock::time_point last_eta_publish{};
 
@@ -165,6 +169,7 @@ void invalidateLocalEndpointEta()
 
 void clearTrajectory()
 {
+  if (altitude_pub) altitude_pub->publish(AltitudeProfile{});
   moving_spline_endpoint.reset();
   invalidateLocalEndpointEta();
   if (receive_traj_)
@@ -229,7 +234,8 @@ void activateTrajectory(const traj_utils::msg::Bspline::ConstPtr &msg,
   }
   moving_spline_endpoint.reset();
   invalidateLocalEndpointEta();
-  if (!fixed_hold_yaw && traj_[1].getMaxControlPointNorm() > 1e-8)
+  spline_speed_bound = traj_[1].getMaxControlPointNorm();
+  if (!fixed_hold_yaw && spline_speed_bound > 1e-8)
   {
     const Eigen::Vector3d endpoint = traj_[0].evaluateDeBoorT(traj_duration_);
     if (endpoint.allFinite()) moving_spline_endpoint = endpoint;
@@ -578,6 +584,18 @@ void cmdCallback()
       estimate.point.z = moving_spline_endpoint->z();
     }
     local_endpoint_eta_pub->publish(estimate);
+    // Reuse the executed spline samples. No search or spline evaluation in
+    // this telemetry path. SYSTEM_TIME, elapsed, duration, speed bound, Z[].
+    if (altitude_pub->get_subscription_count()) {
+      AltitudeProfile profile;
+      if (!estimate.header.frame_id.empty() && t_cur < traj_duration_) {
+        profile.data.reserve(4 + active_path_marker.points.size());
+        profile.data = {time_now.seconds(), t_cur, traj_duration_, spline_speed_bound};
+        for (const auto &point : active_path_marker.points)
+          profile.data.push_back(point.z);
+      }
+      altitude_pub->publish(profile);
+    }
   }
 }
 
@@ -604,6 +622,8 @@ int main(int argc, char **argv)
   active_path_marker.scale.x = 0.075;
   active_path_marker.color.r = 1.0;
   active_path_marker.color.a = 1.0;
+  altitude_pub = node->create_publisher<AltitudeProfile>(
+      "/ego/execution_altitudes", rclcpp::QoS(1).best_effort());
   local_endpoint_eta_pub = node->create_publisher<geometry_msgs::msg::PointStamped>(
       "/ego/local_endpoint_eta", rclcpp::QoS(1).best_effort());
   px4_offboard_.init(*node, cancelOffboardGoal);
