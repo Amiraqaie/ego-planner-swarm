@@ -112,6 +112,11 @@ namespace ego_planner
     planner_manager_->initPlanModules(node_, visualization_);
     strict_route_waypoint_order_ = node_->declare_parameter("fsm/strict_route_waypoint_order", true);
     min_waypoint_separation_ = node_->declare_parameter("fsm/min_waypoint_separation", 0.25);
+    goal_min_distance_ = node_->declare_parameter("fsm/goal_min_distance", 0.25);
+    settled_velocity_threshold_ = node_->declare_parameter("fsm/settled_velocity_threshold", 0.10);
+    if (!std::isfinite(goal_min_distance_) || goal_min_distance_ <= 0 ||
+        !std::isfinite(settled_velocity_threshold_) || settled_velocity_threshold_ <= 0)
+      throw std::invalid_argument("Goal distance and settled velocity threshold must be positive");
     waypoint_passage_tolerance_ = node_->declare_parameter("fsm/waypoint_passage_tolerance", 0.45);
     waypoint_miss_progress_ = node_->declare_parameter("fsm/waypoint_miss_progress", 0.45);
     max_pending_waypoints_ = node_->declare_parameter("fsm/max_pending_waypoints", 20);
@@ -1747,10 +1752,10 @@ namespace ego_planner
     Eigen::Vector3d end_wp(gx, gy, goal_z);
 
     // reboundReplan() rejects start/target closer than 0.2 m and would retry forever.
-    if ((end_wp - odom_pos_).norm() < 0.25)
+    if ((end_wp - odom_pos_).norm() < goal_min_distance_)
     {
-      reject("The goal is less than 0.25 m from the drone.");
-      RCLCPP_WARN(node_->get_logger(), "Goal ignored: closer than 0.25 m to the UAV.");
+      reject("The goal is less than " + std::to_string(goal_min_distance_) + " m from the drone.");
+      RCLCPP_WARN(node_->get_logger(), "Goal ignored: closer than %.3f m to the UAV.", goal_min_distance_);
       return;
     }
 
@@ -3292,8 +3297,8 @@ namespace ego_planner
       rejection_reason = "The goal voxel is unscanned. Move the marker into mapped free space.";
     else if (map->getInflateOccupancy(requested) > 0)
       rejection_reason = "The goal voxel is inside inflated obstacle clearance. Move the marker farther from the obstacle.";
-    else if ((requested - (*context.odometry)).norm() < 0.25)
-      rejection_reason = "The goal is less than 0.25 m from the drone.";
+    else if ((requested - (*context.odometry)).norm() < goal_min_distance_)
+      rejection_reason = "The goal is less than " + std::to_string(goal_min_distance_) + " m from the drone.";
     else if (global_astar && !map->searchFreePath(search_start, requested, path, true, deadline, &search_limit_hit))
       rejection_reason = search_limit_hit ?
           "The route search reached its time or node limit before verifying a path." :
@@ -3309,7 +3314,7 @@ namespace ego_planner
       {
         if (map->searchCanceled() || std::chrono::steady_clock::now() >= deadline)
           break;
-        if ((center - requested).norm() <= tolerance && (center - (*context.odometry)).norm() >= 0.25 &&
+        if ((center - requested).norm() <= tolerance && (center - (*context.odometry)).norm() >= goal_min_distance_ &&
             map->searchFreePath(search_start, center, path, true, deadline, &search_limit_hit))
         {
           *suggestion_type = Response::SUGGESTION_VOXEL_CENTER;
@@ -3344,7 +3349,7 @@ namespace ego_planner
         const bool free = known_free_only ? map->isKnownFreePosition(center) :
             !map->isUnknown(center) && map->getOccupancy(center) == 0 && map->getInflateOccupancy(center) == 0;
         if (free && (center - requested).norm() <= tolerance &&
-            (center - (*context.odometry)).norm() >= 0.25)
+            (center - (*context.odometry)).norm() >= goal_min_distance_)
           candidates.push_back(center);
       }
       if (candidates.empty())
@@ -3444,7 +3449,7 @@ namespace ego_planner
     };
     const auto &goal = active_reported_goal_->pose.position;
     const Eigen::Vector3d requested(goal.x, goal.y, goal.z);
-    const bool reached = !map->getOdomDepthTimeout() && odom_vel_.norm() < 0.1 &&
+    const bool reached = !map->getOdomDepthTimeout() && odom_vel_.norm() < settled_velocity_threshold_ &&
         (requested - odom_pos_).norm() <= waypoint_passage_tolerance_ &&
         is_safe(odom_pos_) && is_safe(requested);
     if (!commandReplacementHold())

@@ -204,6 +204,7 @@ namespace ego_planner
     bool strict_route_active_ = false;
     int max_pending_waypoints_ = 20;
     double min_waypoint_separation_ = 0.25;
+    double goal_min_distance_ = 0.25, settled_velocity_threshold_ = 0.10;
     double waypoint_passage_tolerance_ = 0.45;
     double waypoint_miss_progress_ = 0.45;
     std::optional<Eigen::Vector3d> passage_previous_odom_;
