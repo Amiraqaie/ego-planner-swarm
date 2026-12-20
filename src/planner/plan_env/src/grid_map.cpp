@@ -1507,8 +1507,10 @@ void GridMap::freeOctomapCallback(const octomap_msgs::msg::Octomap::ConstSharedP
   {
     abstract.reset(octomap_msgs::fullMsgToMap(*msg));
     const auto read_depth=node_->get_parameter("grid_map/octomap_read_depth").as_int();
+    // Older standalone launches can intentionally use a different grid size.
+    const bool managed=node_->get_parameter("grid_map/global_octree_coarse_levels").as_int()>=0;
     ngd_depth::select(abstract,read_depth,global_octree_free_probability_,
-                      read_depth==16 ? 0. : mp_.resolution_);
+                      managed || read_depth!=16 ? mp_.resolution_ : 0.);
   }
   catch (const std::exception &error)
   {
