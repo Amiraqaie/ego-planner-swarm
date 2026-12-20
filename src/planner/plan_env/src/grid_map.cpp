@@ -1,3 +1,4 @@
+#include <plan_env/octomap_depth.hpp>
 #include "plan_env/grid_map.h"
 #include "plan_env/octomap_bounds.h"
 
@@ -73,9 +74,18 @@ void GridMap::initMap(rclcpp::Node::SharedPtr node)
   node_->declare_parameter("grid_map/free_astar_max_nodes", 400000);
   node_->declare_parameter("grid_map/free_astar_max_seg", 3.0);
   global_octree_enabled_ = node_->declare_parameter("grid_map/global_octree_enabled", true);
+  const int read_depth=node_->declare_parameter("grid_map/octomap_read_depth",16);
+  if (read_depth<1 || read_depth>16) throw std::invalid_argument("Invalid OctoMap read depth");
   global_octree_depth_ = node_->declare_parameter("grid_map/global_octree_depth", 13);
   global_octree_adaptive_ = node_->declare_parameter("grid_map/global_octree_adaptive", true);
   global_octree_max_depth_ = node_->declare_parameter("grid_map/global_octree_max_depth", 15);
+  // The working tree rebases the selected native depth to depth 16.
+  const int levels=node_->declare_parameter("grid_map/global_octree_coarse_levels",-1);
+  if (levels < -1 || levels>=read_depth) throw std::invalid_argument("Invalid coarse level count");
+  if (levels>=0) {
+    global_octree_depth_=16-levels;
+    global_octree_max_depth_=16;
+  }
   global_octree_free_probability_ = node_->declare_parameter("grid_map/global_octree_free_probability", 0.25);
   global_octree_fallback_ = node_->declare_parameter("grid_map/global_octree_fallback_voxel", false);
   if (global_octree_depth_ < 1 || global_octree_max_depth_ < global_octree_depth_ ||
@@ -1496,10 +1506,15 @@ void GridMap::freeOctomapCallback(const octomap_msgs::msg::Octomap::ConstSharedP
   try
   {
     abstract.reset(octomap_msgs::fullMsgToMap(*msg));
+    const auto read_depth=node_->get_parameter("grid_map/octomap_read_depth").as_int();
+    ngd_depth::select(abstract,read_depth,global_octree_free_probability_,
+                      read_depth==16 ? 0. : mp_.resolution_);
   }
   catch (const std::exception &error)
   {
-    RCLCPP_WARN(node_->get_logger(), "OctoMap deserialization failed: %s", error.what());
+    md_.has_cloud_=false;
+    std::fill(md_.free_buffer_.begin(),md_.free_buffer_.end(),0);
+    RCLCPP_WARN(node_->get_logger(), "OctoMap import failed: %s", error.what());
     return;
   }
   auto *tree = dynamic_cast<octomap::OcTree *>(abstract.get());
