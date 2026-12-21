@@ -1,6 +1,7 @@
 
 #include <ego_planner/ego_replan_fsm.h>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <cmath>
 #include <sstream>
@@ -74,6 +75,9 @@ namespace ego_planner
     node_->declare_parameter("fsm/goal_z_valid_min", 0.1);
     node_->declare_parameter("fsm/use_astar_global", false);
     node_->declare_parameter("fsm/goal_preview_timeout_ms", 1000);
+    node_->declare_parameter("fsm/goal_suggestion_search_free_voxels", true);
+    node_->declare_parameter("fsm/goal_suggestion_max_candidates", 20);
+    node_->declare_parameter("fsm/goal_suggestion_max_z_difference", 0.5);
     std::string goal_topic;
 
     node_->get_parameter("fsm/use_astar_global", use_astar_global_);
@@ -3317,6 +3321,67 @@ namespace ego_planner
         if ((center - requested).norm() <= tolerance && (center - (*context.odometry)).norm() >= goal_min_distance_ &&
             map->searchFreePath(search_start, center, path, true, deadline, &search_limit_hit))
         {
+          *suggestion_type = Response::SUGGESTION_VOXEL_CENTER;
+          break;
+        }
+      }
+    }
+
+    // Only explicit goal previews can offer substitutes. Keep exact checks,
+    // minimum-distance rejections and the existing boundary offer unchanged.
+    if (allow_offer && std::isfinite(tolerance) && path.empty() && !rejection_reason.empty() &&
+        (requested - *context.odometry).norm() >= goal_min_distance_ &&
+        node_->get_parameter("fsm/goal_suggestion_search_free_voxels").as_bool())
+    {
+      const auto limit = node_->get_parameter("fsm/goal_suggestion_max_candidates").as_int();
+      const double dz = node_->get_parameter("fsm/goal_suggestion_max_z_difference").as_double();
+      if (limit < 1 || limit > 1000 || !std::isfinite(dz) || dz < 0)
+        throw std::invalid_argument("Invalid goal suggestion limits");
+
+      // Clip in world coordinates before converting potentially huge tolerances
+      // to indices. Retain only the closest K, with deterministic tie order.
+      Eigen::Vector3d origin, size;
+      map->getRegion(origin, size);
+      const Eigen::Vector3d extent(tolerance, tolerance, std::min(tolerance, dz));
+      const Eigen::Vector3d low = (requested - extent).cwiseMax(origin);
+      const Eigen::Vector3d high = (requested + extent).cwiseMin(origin + size);
+      std::multimap<double, Eigen::Vector3d> nearest;
+      const auto expired = [&] {
+        return map->searchCanceled() || std::chrono::steady_clock::now() >= deadline;
+      };
+      if ((low.array() <= high.array()).all())
+      {
+        Eigen::Vector3i first, last;
+        map->posToIndex(low, first);
+        map->posToIndex(high, last);
+        map->boundIndex(first);
+        map->boundIndex(last);
+        for (int x = first.x(); x <= last.x() && !expired(); ++x)
+          for (int y = first.y(); y <= last.y() && !expired(); ++y)
+            for (int z = first.z(); z <= last.z(); ++z)
+            {
+              Eigen::Vector3d center;
+              map->indexToPos(Eigen::Vector3i(x, y, z), center);
+              const double d2 = (center - requested).squaredNorm();
+              if (d2 > tolerance * tolerance || std::abs(center.z() - requested.z()) > dz + 1e-9 ||
+                  (nearest.size() == size_t(limit) && d2 >= nearest.rbegin()->first) ||
+                  (center - *context.odometry).norm() < goal_min_distance_ ||
+                  !map->isKnownFreePosition(center) || map->getOccupancy(center) > 0)
+                continue;
+              nearest.emplace(d2, center);
+              if (nearest.size() > size_t(limit))
+                nearest.erase(std::prev(nearest.end()));
+            }
+      }
+      for (const auto &entry : nearest)
+      {
+        if (expired()) break;
+        std::vector<Eigen::Vector3d> route;
+        const auto &center = entry.second;
+        if (map->searchFreePath(search_start, center, route, true, deadline, &search_limit_hit) &&
+            !route.empty() && (route.back() - center).norm() < 1e-5)
+        {
+          path = std::move(route);
           *suggestion_type = Response::SUGGESTION_VOXEL_CENTER;
           break;
         }
