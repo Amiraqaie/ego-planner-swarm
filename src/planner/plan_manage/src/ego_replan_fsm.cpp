@@ -2449,7 +2449,7 @@ namespace ego_planner
                  GoalStatus::GLOBAL_SEARCH, "Inside obstacle clearance. Holding to verify an exit.");
       return true;
     }
-    const auto fail = [&](const char *why){ abortEscape(why); return true; };
+    const auto fail = [&](const std::string &why){ abortEscape(why); return true; };
     if (!pending_global_goal_) return fail("Recovery mission canceled.");
     if (!px4_offboard_.ready()) return fail("Offboard lost during recovery.");
     if (!freshOdom() || map->getOdomDepthTimeout() ||
