@@ -738,6 +738,9 @@ int main(int argc, char **argv)
   px4_offboard_.stop();
   pos_cmd_pub.reset();
   active_path_pub.reset();
+  local_endpoint_eta_pub.reset();
+  altitude_pub.reset();
+  active_scan.reset();
   rclcpp::shutdown();
 
   return 0;
