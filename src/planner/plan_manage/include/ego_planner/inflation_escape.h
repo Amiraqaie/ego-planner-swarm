@@ -10,6 +10,8 @@ namespace ego_planner {
 struct EscapeLimits {
   double radius = 1.0, speed = 0.2, acceleration = 0.3, extra = 0.10;
   double timeout = 5.0, body = 0.18;
+  double tracking_error_radius = 0.12, arrival_tolerance = 0.07, settled_velocity = 0.08;
+  double odom_timeout = 0.2, map_timeout = 2.0, settling_timeout = 5.0;
 };
 
 // A straight cubic with three repeated controls at either end starts and

@@ -22,7 +22,15 @@ namespace ego_planner
     e.extra = node_->declare_parameter("fsm/escape_extra_clearance", e.extra);
     e.timeout = node_->declare_parameter("fsm/escape_timeout", e.timeout);
     e.body = node_->declare_parameter("fsm/escape_body_radius", e.body);
-    for (double v : {e.radius,e.speed,e.acceleration,e.extra,e.timeout,e.body})
+    e.tracking_error_radius = node_->declare_parameter("fsm/escape_tracking_error_radius", e.tracking_error_radius);
+    e.arrival_tolerance = node_->declare_parameter("fsm/escape_arrival_tolerance", e.arrival_tolerance);
+    e.settled_velocity = node_->declare_parameter("fsm/escape_settled_velocity", e.settled_velocity);
+    e.odom_timeout = node_->declare_parameter("fsm/escape_odom_timeout", e.odom_timeout);
+    e.map_timeout = node_->declare_parameter("fsm/escape_map_timeout", e.map_timeout);
+    e.settling_timeout = node_->declare_parameter("fsm/escape_settling_timeout", e.settling_timeout);
+    for (double v : {e.radius,e.speed,e.acceleration,e.extra,e.timeout,e.body,
+                     e.tracking_error_radius,e.arrival_tolerance,e.settled_velocity,
+                     e.odom_timeout,e.map_timeout,e.settling_timeout})
       if (!std::isfinite(v) || v <= 0)
         throw std::invalid_argument("Escape parameters must be finite and positive");
     if (e.body < 0.16 || e.body > 1 || e.radius > 3)
@@ -2412,6 +2420,11 @@ namespace ego_planner
   {
     const auto map = planner_manager_->grid_map_;
     const auto now = std::chrono::steady_clock::now();
+    const auto &limits = escape_limits_;
+    const auto freshOdom = [&]() {
+      return latest_odom_received_ && std::chrono::steady_clock::now() - *latest_odom_received_
+          <= std::chrono::duration<double>(limits.odom_timeout);
+    };
     if (!recovering_) {
       if ((!have_target_ && !pending_global_goal_) || !have_odom_ || !px4_offboard_.ready() ||
           !inflationStart(map, odom_pos_)) return false;
@@ -2427,7 +2440,7 @@ namespace ego_planner
       recovering_ = true;
       escape_since_ = now;
       changeFSMExecState(WAIT_TARGET, "INFLATION_ESCAPE");
-      if (!hasFreshHoldOdometry()) {
+      if (!freshOdom()) {
         abortEscape("Stale odometry at recovery start.");
         return true;
       }
@@ -2439,25 +2452,34 @@ namespace ego_planner
     const auto fail = [&](const char *why){ abortEscape(why); return true; };
     if (!pending_global_goal_) return fail("Recovery mission canceled.");
     if (!px4_offboard_.ready()) return fail("Offboard lost during recovery.");
-    if (!hasFreshHoldOdometry() || map->getOdomDepthTimeout() ||
-        now-map_received_ > std::chrono::seconds(2))
+    if (!freshOdom() || map->getOdomDepthTimeout() ||
+        now-map_received_ > std::chrono::duration<double>(limits.map_timeout))
       return fail("Recovery stopped because map or odometry is stale.");
     const auto tree = map->recoveryTree();
     if (!tree || !planner_manager_->swarm_trajs_buf_.empty())
       return fail("Recovery requires a raw OctoMap and single-vehicle operation.");
     if (std::chrono::duration<double>(now-escape_since_).count() >= escape_limits_.timeout)
       return fail("Recovery timed out. Check clearance and tracking.");
-    const bool settled = odom_vel_.norm() < 0.08;
+    const bool settled = odom_vel_.norm() < limits.settled_velocity;
     EscapeSpace space(*tree, map->recoveryFreeProbability(), escape_limits_.body);
     const auto allowed = [&](const auto &p){ return map->recoveryBounds(p,escape_limits_.body); };
     if (escape_end_) {
       auto &local = planner_manager_->local_data_;
       const double t = (rclcpp::Clock().now()-local.start_time_).seconds();
       const Eigen::Vector3d command = local.position_traj_.evaluateDeBoorT(std::clamp(t,0.,local.duration_));
-      if (!map->isKnownFreePosition(*escape_end_) || (command-odom_pos_).norm()>0.12 ||
-          !space.valid(command,*escape_end_,allowed) || !space.valid(odom_pos_,*escape_end_,allowed))
-        return fail("Escape corridor or tracking is no longer safe.");
-      if (t < local.duration_ || (odom_pos_-*escape_end_).norm()>0.07) return true;
+      if (!map->isKnownFreePosition(*escape_end_))
+        return fail("Escape endpoint is no longer known free.");
+      const double error = (command-odom_pos_).norm();
+      if (!std::isfinite(error) || error > limits.tracking_error_radius)
+        return fail("Escape tracking error " + std::to_string(error) + " m exceeds " +
+                    std::to_string(limits.tracking_error_radius) + " m.");
+      if (!space.valid(command,*escape_end_,allowed))
+        return fail("Escape corridor from the commanded position is unsafe.");
+      if (!space.valid(odom_pos_,*escape_end_,allowed))
+        return fail("Escape corridor from the measured position is unsafe.");
+      if (t >= local.duration_ + limits.settling_timeout)
+        return fail("Escape settling timeout reached.");
+      if (t < local.duration_ || (odom_pos_-*escape_end_).norm()>limits.arrival_tolerance) return true;
     }
     if (!settled) return true;
     if (map->isKnownFreePosition(odom_pos_) && space.valid(odom_pos_,odom_pos_,allowed)) {
@@ -2486,7 +2508,7 @@ namespace ego_planner
     Eigen::MatrixXd cp(3,6);
     cp.leftCols(3).colwise() = odom_pos_;
     cp.rightCols(3).colwise() = *escape_end_;
-    if (!hasFreshHoldOdometry()) return fail("Odometry expired during escape planning.");
+    if (!freshOdom()) return fail("Odometry expired during escape planning.");
     planner_manager_->installEscape(UniformBspline(cp,3,dt));
     if (!publishLocalSpline(generation)) return fail("Escape publication superseded.");
     RCLCPP_INFO(node_->get_logger(), "Verified inflation exit (%.3f, %.3f, %.3f), duration %.2fs",
