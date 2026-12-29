@@ -19,7 +19,12 @@ int main() {
   auto exit=space.find(start,config,bounds,free);
   assert(exit && exit->x()>=.30 && exit->y()==0 && exit->z()==0);
   assert(!space.find(P(-.05,0,0),config,bounds,free));
-  assert(!space.find(P(.16,0,0),config,bounds,free));
+  // 0.18 m body + 0.01 m padding - 0.10 m voxel = 0.09 m.
+  assert(!space.find(P(.089,0,0),config,bounds,free));
+  assert(space.find(P(.091,0,0),config,bounds,free));
+  assert(space.find(P(.16,0,0),config,bounds,free));
+  assert(!space.valid(P(.16,0,0),P(.12,0,0),bounds));
+  assert(!space.valid(P(.3,.55,0),P(.3,.55,0),bounds)); // unknown 0.15 m away
   assert(!space.find(P(.195,.69,0),config,bounds,free));
   assert(!space.valid(*exit,start,bounds));
   assert(!space.valid(start,P(.5,0,.41),bounds));

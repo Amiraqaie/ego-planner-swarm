@@ -27,7 +27,11 @@ class EscapeSpace {
   // or uncertain cells intersecting the swept body. Never use odom-carved free cells.
   double clearance(const Point &p) const {
     const double r = tree.getResolution();
-    const double extent = body + step/2 + 1.5*r;
+    const double padded = body + step/2;
+    // Allow one voxel of overlap with mapped obstacles during recovery only.
+    // Unknown and uncertain space still require the full padded body radius.
+    const double minimum = std::max(0.0, padded - r);
+    const double extent = padded + 1.5*r;
     double best = extent;
     const auto lo = ((p.array()-extent)/r).floor().cast<int>().eval();
     const auto hi = ((p.array()+extent)/r).floor().cast<int>().eval();
@@ -39,8 +43,10 @@ class EscapeSpace {
           if (d2 > best*best) continue;
           const auto *cell = tree.search(center.x(),center.y(),center.z());
           if (!cell || cell->getOccupancy() > threshold) {
-            if (d2 <= (body+step/2)*(body+step/2)) return -1;
-            if (cell && tree.isNodeOccupied(cell)) best = std::sqrt(d2);
+            const bool occupied = cell && tree.isNodeOccupied(cell);
+            const double required = occupied ? minimum : padded;
+            if (d2 <= required*required) return -1;
+            if (occupied) best = std::sqrt(d2);
           }
         }
     return best;
