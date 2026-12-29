@@ -227,7 +227,8 @@ namespace ego_planner
                  ego_planner_interfaces::srv::PreviewGoal::Request::SharedPtr request)
           {
             enqueuePreview({request->goal, request->tolerance, true,
-                [service, id](PreviewResponse response) { service->send_response(*id, response); }});
+                [service, id](PreviewResponse response) { service->send_response(*id, response); },
+                {request->restrict_altitude, request->min_z, request->max_z}});
           }, rmw_qos_profile_services_default, goal_input_group_);
       stop_service_ = node_->create_service<std_srvs::srv::Trigger>(
           "/ego/stop",
@@ -402,7 +403,8 @@ namespace ego_planner
           context.map->setSearchCancellation(cancel);
         response.plan = previewGoal(context, work->goal, work->tolerance,
             response.rejection_reason, response.frontier_status,
-            work->offer_alternative ? &response.suggestion_type : nullptr);
+            work->offer_alternative ? &response.suggestion_type : nullptr,
+            work->altitude, &response.no_route_in_band);
       }
       catch (const std::exception &error)
       {
@@ -3238,7 +3240,8 @@ namespace ego_planner
 
   nav_msgs::msg::Path EGOReplanFSM::previewGoal(const PreviewContext &context, const GoalPose &goal,
                                               double tolerance, std::string &rejection_reason,
-                                              std::string &frontier_status, uint8_t *suggestion_type)
+                                              std::string &frontier_status, uint8_t *suggestion_type,
+                                              SearchAltitude altitude, bool *no_route_in_band)
   {
     using namespace std::chrono_literals;
     auto map = context.map;
@@ -3255,6 +3258,12 @@ namespace ego_planner
       rejection_reason = "The goal must be in the map frame. Set RViz Fixed Frame to map.";
     else if (!context.odometry || !context.odometry->allFinite())
       rejection_reason = "Waiting for valid drone odometry.";
+    else if (!altitude.valid())
+      rejection_reason = "Altitude bounds must be finite with min_z below max_z.";
+    else if (!altitude.contains(search_start.z()) || !altitude.contains(goal.pose.position.z))
+      rejection_reason = "The drone and goal must both be inside the requested altitude range.";
+    else if (altitude.enabled && !global_astar)
+      rejection_reason = "Altitude-restricted previews require global known-free path search.";
     else if (map->waitingForOctomap())
       rejection_reason = "Waiting for a usable full OctoMap.";
     else if (!map->isInMap((*context.odometry)))
@@ -3263,7 +3272,7 @@ namespace ego_planner
              (!known_free_only || !map->isUnseen((*context.odometry))))
     {
       const auto exit = inflationStart(map, search_start) ? escapePoint(map, search_start) : std::nullopt;
-      if (!exit)
+      if (!exit || !altitude.contains(exit->z()))
         rejection_reason = "Drone inside obstacle clearance. No verified exit available.";
       else {
         search_start = *exit;
@@ -3303,10 +3312,17 @@ namespace ego_planner
       rejection_reason = "The goal voxel is inside inflated obstacle clearance. Move the marker farther from the obstacle.";
     else if ((requested - (*context.odometry)).norm() < goal_min_distance_)
       rejection_reason = "The goal is less than " + std::to_string(goal_min_distance_) + " m from the drone.";
-    else if (global_astar && !map->searchFreePath(search_start, requested, path, true, deadline, &search_limit_hit))
+    else if (global_astar && !map->searchFreePath(search_start, requested, path, true, deadline, &search_limit_hit, nullptr, altitude))
+    {
+      path.clear();
+      if (altitude.enabled && no_route_in_band && !search_limit_hit && !map->searchCanceled() &&
+          std::chrono::steady_clock::now() < deadline)
+        *no_route_in_band = true;
       rejection_reason = search_limit_hit ?
           "The route search reached its time or node limit before verifying a path." :
+          altitude.enabled ? "No known-free route was found inside the requested altitude range." :
           "The goal voxel is free, but no connected known-free route was found from the drone.";
+    }
 
     // A single pose confirms the destination alone in local planning mode.
     if (!global_astar && rejection_reason.empty())
@@ -3319,7 +3335,7 @@ namespace ego_planner
         if (map->searchCanceled() || std::chrono::steady_clock::now() >= deadline)
           break;
         if ((center - requested).norm() <= tolerance && (center - (*context.odometry)).norm() >= goal_min_distance_ &&
-            map->searchFreePath(search_start, center, path, true, deadline, &search_limit_hit))
+            map->searchFreePath(search_start, center, path, true, deadline, &search_limit_hit, nullptr, altitude))
         {
           *suggestion_type = Response::SUGGESTION_VOXEL_CENTER;
           break;
@@ -3363,7 +3379,7 @@ namespace ego_planner
               Eigen::Vector3d center;
               map->indexToPos(Eigen::Vector3i(x, y, z), center);
               const double d2 = (center - requested).squaredNorm();
-              if (d2 > tolerance * tolerance || std::abs(center.z() - requested.z()) > dz + 1e-9 ||
+              if (!altitude.contains(center.z()) || d2 > tolerance * tolerance || std::abs(center.z() - requested.z()) > dz + 1e-9 ||
                   (nearest.size() == size_t(limit) && d2 >= nearest.rbegin()->first) ||
                   (center - *context.odometry).norm() < goal_min_distance_ ||
                   !map->isKnownFreePosition(center) || map->getOccupancy(center) > 0)
@@ -3378,7 +3394,7 @@ namespace ego_planner
         if (expired()) break;
         std::vector<Eigen::Vector3d> route;
         const auto &center = entry.second;
-        if (map->searchFreePath(search_start, center, route, true, deadline, &search_limit_hit) &&
+        if (map->searchFreePath(search_start, center, route, true, deadline, &search_limit_hit, nullptr, altitude) &&
             !route.empty() && (route.back() - center).norm() < 1e-5)
         {
           path = std::move(route);
@@ -3409,7 +3425,7 @@ namespace ego_planner
       {
         const auto &c = pose.position;
         const Eigen::Vector3d center(c.x, c.y, c.z);
-        if (!center.allFinite() || !map->isInMap(center))
+        if (!center.allFinite() || !altitude.contains(center.z()) || !map->isInMap(center))
           continue;
         const bool free = known_free_only ? map->isKnownFreePosition(center) :
             !map->isUnknown(center) && map->getOccupancy(center) == 0 && map->getInflateOccupancy(center) == 0;
@@ -3437,7 +3453,7 @@ namespace ego_planner
         }
         if (map->searchCanceled() || std::chrono::steady_clock::now() >= deadline)
           break;
-        if (map->searchFreePath(search_start, candidate, path, true, deadline, &search_limit_hit))
+        if (map->searchFreePath(search_start, candidate, path, true, deadline, &search_limit_hit, nullptr, altitude))
           break;
         frontier_limit_hit |= search_limit_hit;
       }
@@ -3462,6 +3478,11 @@ namespace ego_planner
     }
     for (const auto &point : path)
     {
+      if (!altitude.contains(point.z()))
+      {
+        rejection_reason = "The preview exceeded the requested altitude range.";
+        return {};
+      }
       geometry_msgs::msg::PoseStamped waypoint;
       waypoint.header = plan.header;
       waypoint.pose.position.x = point.x();

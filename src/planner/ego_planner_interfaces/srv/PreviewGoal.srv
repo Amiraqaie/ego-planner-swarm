@@ -1,6 +1,10 @@
 # Check a goal without starting a flight. A zero tolerance checks the exact goal only.
 geometry_msgs/PoseStamped goal
 float32 tolerance
+# Optional inclusive map-frame altitude bounds in metres, preview only.
+bool restrict_altitude false
+float64 min_z
+float64 max_z
 ---
 # Empty if neither the requested goal nor an alternative can be reached.
 nav_msgs/Path plan
@@ -13,3 +17,6 @@ uint8 SUGGESTION_NONE=0
 uint8 SUGGESTION_FRONTIER=1
 uint8 SUGGESTION_VOXEL_CENTER=2
 uint8 suggestion_type
+
+# Exact restricted search exhausted without a route (excludes search limits).
+bool no_route_in_band

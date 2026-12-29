@@ -140,8 +140,8 @@ class GridMap::OctreeSearch
 {
 public:
   OctreeSearch(GridMap &map, std::shared_ptr<const octomap::OcTree> tree, const Point &start,
-               const Point &goal, Clock::time_point deadline, bool exact)
-      : map_(map), tree_(std::move(tree)), start_(start), goal_(goal), deadline_(deadline),
+               const Point &goal, Clock::time_point deadline, bool exact, SearchAltitude altitude = {})
+      : altitude_(altitude), map_(map), tree_(std::move(tree)), start_(start), goal_(goal), deadline_(deadline),
         tree_depth_(tree_->getTreeDepth()), size_(1 << tree_depth_), resolution_(tree_->getResolution()),
         origin_(Point::Constant(-0.5 * size_ * resolution_)),
         preferred_(map_.global_octree_depth_),
@@ -429,7 +429,7 @@ private:
     const Point center = position(cell);
     const double half = width(cell.depth) * resolution_ / 2.0;
     const Point lo = center.array() - half, hi = center.array() + half;
-    const bool valid = (lo.array() >= map_.mp_.map_min_boundary_.array() - 1e-8).all() &&
+    const bool valid = altitude_.contains(center.z()) && (lo.array() >= map_.mp_.map_min_boundary_.array() - 1e-8).all() &&
         (hi.array() <= map_.mp_.map_max_boundary_.array() + 1e-8).all() &&
         map_.isKnownFreePosition(center) &&
         covered(tree_->search(octomapKey(cell.low), cell.depth));
@@ -467,6 +467,14 @@ private:
       visit(Cell{parent.low + Key(i & 1, (i >> 1) & 1, (i >> 2) & 1) * half, parent.depth + 1});
   }
 
+  // Keep partially overlapping parents so legal children remain reachable.
+  bool outsideAltitude(const Cell &cell) const
+  {
+    if (!altitude_.enabled) return false;
+    const double low = origin_.z() + cell.low.z() * resolution_;
+    return low > altitude_.high || low + width(cell.depth) * resolution_ < altitude_.low;
+  }
+
   void faceCandidates(const Cell &source, const Cell &current, const Cell &candidate, int axis,
                       int across, std::unordered_set<Cell, CellHash> &result)
   {
@@ -478,7 +486,7 @@ private:
                        source.low[i] >= candidate.low[i] + extent))
         return;
     // An absent subtree cannot contain a navigable cell at a finer depth.
-    if (expired() || !tree_->search(octomapKey(candidate.low), candidate.depth))
+    if (outsideAltitude(candidate) || expired() || !tree_->search(octomapKey(candidate.low), candidate.depth))
       return;
     if (!(candidate == current) && accepted(candidate) && std::isfinite(cost(current, candidate)))
     {
@@ -503,7 +511,7 @@ private:
 
   void internalCandidates(const Cell &current, const Cell &candidate, std::unordered_set<Cell, CellHash> &result)
   {
-    if (expired() || !tree_->search(octomapKey(candidate.low), candidate.depth))
+    if (outsideAltitude(candidate) || expired() || !tree_->search(octomapKey(candidate.low), candidate.depth))
       return;
     if (accepted(candidate) && std::isfinite(cost(current, candidate)))
     {
@@ -611,6 +619,7 @@ private:
     map_.global_octree_markers_->publish(output);
   }
 
+  const SearchAltitude altitude_;
   GridMap &map_;
   std::shared_ptr<const octomap::OcTree> tree_;
   Point start_, goal_;
@@ -646,7 +655,7 @@ bool GridMap::blockedGlobalGoalBoundary(const Point &goal, std::vector<Point> *c
 
 bool GridMap::searchOctreePath(const Point &start, const Point &goal, std::vector<Point> &path,
                               bool exact, Clock::time_point deadline, bool *search_limit_hit,
-                              std::vector<Point> *raw_path)
+                              std::vector<Point> *raw_path, SearchAltitude altitude)
 {
   const auto started = Clock::now();
   path.clear();
@@ -661,7 +670,7 @@ bool GridMap::searchOctreePath(const Point &start, const Point &goal, std::vecto
     return false;
   }
 
-  OctreeSearch search(*this, tree, start, goal, deadline, exact);
+  OctreeSearch search(*this, tree, start, goal, deadline, exact, altitude);
   std::vector<Point> raw;
   bool limited = false;
   const bool admissible = search.admissibleEndpoints(exact);
@@ -675,7 +684,7 @@ bool GridMap::searchOctreePath(const Point &start, const Point &goal, std::vecto
     std::vector<Point> fallback_raw, fallback_path;
     bool fallback_limited = false;
     const bool fallback_reached = searchPath(start, goal, fallback_path, exact, deadline,
-                                             &fallback_limited, &fallback_raw, false, edge_cost, remaining_nodes);
+                                             &fallback_limited, &fallback_raw, false, edge_cost, remaining_nodes, altitude);
     limited = limited || fallback_limited;
     if (fallback_reached || (!fallback_path.empty() &&
         (raw.empty() || (fallback_path.back() - goal).norm() < (raw.back() - goal).norm())))

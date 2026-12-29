@@ -510,11 +510,18 @@ GridMap::Ptr GridMap::planningSnapshot() const
 bool GridMap::searchFreePath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
                              std::vector<Eigen::Vector3d> &path, bool exact,
                              std::chrono::steady_clock::time_point deadline,
-                             bool *search_limit_hit, std::vector<Eigen::Vector3d> *raw_path)
+                             bool *search_limit_hit, std::vector<Eigen::Vector3d> *raw_path, SearchAltitude altitude)
 {
+  if (!altitude.valid() || !altitude.contains(start.z()) || !altitude.contains(goal.z()))
+  {
+    path.clear();
+    if (raw_path) raw_path->clear();
+    if (search_limit_hit) *search_limit_hit = false;
+    return false;
+  }
   if (global_octree_enabled_)
-    return searchOctreePath(start, goal, path, exact, deadline, search_limit_hit, raw_path);
-  return searchPath(start, goal, path, exact, deadline, search_limit_hit, raw_path, false);
+    return searchOctreePath(start, goal, path, exact, deadline, search_limit_hit, raw_path, altitude);
+  return searchPath(start, goal, path, exact, deadline, search_limit_hit, raw_path, false, {}, -1, altitude);
 }
 
 bool GridMap::searchLocalPath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
@@ -528,7 +535,7 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
                              std::vector<Eigen::Vector3d> &path, bool exact,
                              std::chrono::steady_clock::time_point deadline,
                              bool *search_limit_hit, std::vector<Eigen::Vector3d> *raw_path, bool local, const EdgeCost &confidence_edge,
-                             int remaining_nodes)
+                             int remaining_nodes, SearchAltitude altitude)
 {
   const auto started = !local ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   path.clear();
@@ -653,10 +660,11 @@ bool GridMap::searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &go
           float step_cost = s * std::sqrt(static_cast<float>(dx * dx + dy * dy + dz * dz));
           const int na = toAddress(nb);
           const auto it = g.find(na);
-          if (exact || soft || confidence_edge)
+          if (exact || soft || confidence_edge || altitude.enabled)
           {
             Eigen::Vector3d neighbor;
             indexToPos(nb, neighbor);
+            if (!altitude.contains(neighbor.z())) continue;
             // Confidence-checked edges are more expensive. Skip one whose
             // lower bound already cannot improve the recorded route.
             if (confidence_edge && it != g.end() &&

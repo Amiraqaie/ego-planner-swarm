@@ -171,6 +171,15 @@ struct MappingData
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
+// Passed by value per search so simultaneous flight planning stays unrestricted.
+struct SearchAltitude
+{
+  bool enabled = false;
+  double low = 0, high = 0;
+  bool valid() const { return !enabled || (std::isfinite(low) && std::isfinite(high) && low < high); }
+  bool contains(double z) const { return !enabled || (z >= low && z <= high); }
+};
+
 class GridMap
 {
 public:
@@ -232,7 +241,7 @@ public:
                       std::chrono::steady_clock::time_point deadline =
                         std::chrono::steady_clock::time_point::max(),
                       bool *search_limit_hit = nullptr,
-                      std::vector<Eigen::Vector3d> *raw_path = nullptr);
+                      std::vector<Eigen::Vector3d> *raw_path = nullptr, SearchAltitude altitude = {});
   bool blockedGlobalGoalBoundary(const Eigen::Vector3d &goal, std::vector<Eigen::Vector3d> *centers = nullptr);
   auto recoveryTree() const { return std::atomic_load(&octree_snapshot_); }
   double recoveryFreeProbability() const { return global_octree_free_probability_; }
@@ -278,14 +287,14 @@ private:
   bool searchOctreePath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
                         std::vector<Eigen::Vector3d> &path, bool exact,
                         std::chrono::steady_clock::time_point deadline, bool *search_limit_hit,
-                        std::vector<Eigen::Vector3d> *raw_path);
+                        std::vector<Eigen::Vector3d> *raw_path, SearchAltitude altitude);
   void shortcutGlobalPath(const std::vector<Eigen::Vector3d> &raw, std::vector<Eigen::Vector3d> &path,
                           const EdgeCost &edge_cost, std::chrono::steady_clock::time_point deadline);
   bool searchPath(const Eigen::Vector3d &start, const Eigen::Vector3d &goal,
                   std::vector<Eigen::Vector3d> &path, bool exact,
                   std::chrono::steady_clock::time_point deadline, bool *search_limit_hit,
                   std::vector<Eigen::Vector3d> *raw_path, bool local, const EdgeCost &confidence_edge = {},
-                  int remaining_nodes = -1);
+                  int remaining_nodes = -1, SearchAltitude altitude = {});
 
   // get depth image and camera pose
   void depthPoseCallback(const sensor_msgs::msg::Image::ConstPtr &img,

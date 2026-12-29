@@ -248,6 +248,7 @@ namespace ego_planner
       double tolerance;
       bool offer_alternative;
       std::function<void(PreviewResponse)> reply;
+      SearchAltitude altitude{};
     };
     void enqueuePreview(PreviewWork work);
     void previewLoop();
@@ -340,7 +341,8 @@ namespace ego_planner
     void activateGlobalReference(const GlobalRequest &request, GlobalTrajData route);
     nav_msgs::msg::Path previewGoal(const PreviewContext &context, const GoalPose &goal,
                                     double tolerance, std::string &rejection_reason,
-                                    std::string &frontier_status, uint8_t *suggestion_type = nullptr);
+                                    std::string &frontier_status, uint8_t *suggestion_type = nullptr,
+                                    SearchAltitude altitude = {}, bool *no_route_in_band = nullptr);
     bool globalPathBlocked();
 
     /* ROS functions */
