@@ -14,7 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
-#include "std_msgs/msg/int32.hpp"
+#include "traj_utils/msg/goal_boundary.hpp"
 #include "std_msgs/msg/int64.hpp"
 #include "ego_planner/px4_offboard.h"
 
@@ -22,6 +22,7 @@ static rclcpp::Logger execution_logger = rclcpp::get_logger("traj_server");
 rclcpp::Time time_last_(0, 0, RCL_SYSTEM_TIME);
 double odom_yaw_ = 0.0;
 bool reset_on_next_traj_ = true;               // true so the first trajectory also starts clean
+uint64_t planner_session_ = 0;
 int64_t min_valid_traj_id_ = 0;
 int64_t goal_reference_traj_id_ = -1;
 int64_t canceled_goal_reference_traj_id_ = -1;
@@ -193,17 +194,33 @@ void cancelOffboardGoal()
   clearTrajectory();
 }
 
-void newGoalCallback(std_msgs::msg::Int32::ConstSharedPtr msg)
+// Call only after validating the incoming message. An old session may
+// never reset the ID filters, even with a larger trajectory number.
+void adoptPlannerSession(uint64_t session)
+{
+  if (session == planner_session_) return;
+  RCLCPP_INFO(execution_logger, "Planner session %llu -> %llu, resetting trajectory sequence",
+              static_cast<unsigned long long>(planner_session_), static_cast<unsigned long long>(session));
+  planner_session_ = session;
+  min_valid_traj_id_ = 0;
+  traj_id_ = goal_reference_traj_id_ = canceled_goal_reference_traj_id_ = -1;
+  reset_on_next_traj_ = true;
+}
+
+void newGoalCallback(traj_utils::msg::GoalBoundary::ConstSharedPtr msg)
 {
   px4_offboard_.poll();
-  if (msg->data < min_valid_traj_id_ || msg->data < traj_id_)
+  if (!msg->planner_session || msg->planner_session < planner_session_ || msg->trajectory_id < 0)
+    return;
+  adoptPlannerSession(msg->planner_session);
+  if (msg->trajectory_id < min_valid_traj_id_ || msg->trajectory_id < traj_id_)
     return;
 
   finishScan("A navigation goal replaced the scan.");
   new_goal_pending = true;
   clearTrajectory();
-  min_valid_traj_id_ = static_cast<int64_t>(msg->data) + 1;
-  goal_reference_traj_id_ = msg->data;
+  min_valid_traj_id_ = static_cast<int64_t>(msg->trajectory_id) + 1;
+  goal_reference_traj_id_ = msg->trajectory_id;
 }
 
 void activateTrajectory(const traj_utils::msg::Bspline::ConstPtr &msg,
@@ -254,11 +271,15 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
     RCLCPP_WARN(execution_logger, "Future-time handoff is unsupported; ignoring legacy scheduled spline.");
     return;
   }
-  if (msg->traj_id < min_valid_traj_id_ || msg->traj_id <= traj_id_)
+  if (!msg->planner_session || msg->planner_session < planner_session_ ||
+      msg->traj_id < 0 || msg->goal_reference_traj_id < 0)
+    return;
+  const bool same_session = msg->planner_session == planner_session_;
+  if (same_session && (msg->traj_id < min_valid_traj_id_ || msg->traj_id <= traj_id_))
   {
     return;
   }
-  if (px4_offboard_.enabled())
+  if (same_session && px4_offboard_.enabled())
   {
     if (msg->goal_reference_traj_id <= canceled_goal_reference_traj_id_ ||
         msg->goal_reference_traj_id < goal_reference_traj_id_)
@@ -316,6 +337,7 @@ void bsplineCallback(traj_utils::msg::Bspline::ConstPtr msg)
     return;
   }
 
+  adoptPlannerSession(msg->planner_session);
   activateTrajectory(msg, pos_traj, duration);
 }
 
@@ -634,7 +656,7 @@ int main(int argc, char **argv)
       bsplineCallback);
   auto odom_sub = node->create_subscription<nav_msgs::msg::Odometry>(
       "odom_world", 10, odomCallback);
-  auto goal_sub = node->create_subscription<std_msgs::msg::Int32>(
+  auto goal_sub = node->create_subscription<traj_utils::msg::GoalBoundary>(
       "/ego/new_goal", 10, newGoalCallback);
   using GoalStatus = ego_planner_interfaces::msg::GoalStatus;
   auto status_sub = node->create_subscription<GoalStatus>(

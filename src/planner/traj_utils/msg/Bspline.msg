@@ -1,3 +1,5 @@
+# Monotonic planner startup time on the shared host (nanoseconds).
+uint64 planner_session
 int32 drone_id
 
 int32 order

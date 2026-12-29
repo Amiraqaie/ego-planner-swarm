@@ -36,7 +36,7 @@
 #include "ego_planner/planner_manager.h"
 #include "traj_utils/planning_visualization.h"
 #include <future>
-#include <std_msgs/msg/int32.hpp>
+#include <traj_utils/msg/goal_boundary.hpp>
 #include <std_msgs/msg/int64.hpp>
 
 using std::vector;
@@ -109,6 +109,9 @@ namespace ego_planner
 
     bool flag_escape_emergency_;
     Px4Offboard px4_offboard_;
+    // Planner and trajectory server share the host monotonic clock across containers.
+    const uint64_t planner_session_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     int64_t goal_reference_traj_id_ = 0;
     std::optional<bool> pending_swarm_publish_;
 
@@ -357,7 +360,7 @@ namespace ego_planner
     bool checkCollision();
     void publishSwarmTrajs(bool startup_pub);
     double goal_z_valid_min_;
-    rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr new_goal_pub_;
+    rclcpp::Publisher<traj_utils::msg::GoalBoundary>::SharedPtr new_goal_pub_;
 
   public:
     EGOReplanFSM(/* args */)

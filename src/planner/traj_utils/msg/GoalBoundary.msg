@@ -1,0 +1,2 @@
+uint64 planner_session
+int32 trajectory_id

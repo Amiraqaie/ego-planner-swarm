@@ -182,7 +182,7 @@ namespace ego_planner
     
     swarm_trajs_pub_ = node_->create_publisher<traj_utils::msg::MultiBsplines>(pub_topic_name, 10);
     goal_status_pub_ = node_->create_publisher<GoalStatus>("/ego/goal_status", 30);
-    new_goal_pub_ = node_->create_publisher<std_msgs::msg::Int32>("/ego/new_goal", 10);
+    new_goal_pub_ = node_->create_publisher<traj_utils::msg::GoalBoundary>("/ego/new_goal", 10);
     broadcast_bspline_pub_ = node_->create_publisher<traj_utils::msg::Bspline>("planning/broadcast_bspline_from_planner", 10);
     broadcast_bspline_sub_ = node_->create_subscription<traj_utils::msg::Bspline>(
         "planning/broadcast_bspline_to_planner",
@@ -1499,8 +1499,9 @@ namespace ego_planner
 
       if (request.restart || px4_offboard_.enabled())
       {
-        std_msgs::msg::Int32 goal_notice;
-        goal_notice.data = goal_reference_traj_id_;
+        traj_utils::msg::GoalBoundary goal_notice;
+        goal_notice.planner_session = planner_session_;
+        goal_notice.trajectory_id = goal_reference_traj_id_;
         new_goal_pub_->publish(goal_notice);
       }
     }
@@ -3143,6 +3144,7 @@ namespace ego_planner
     traj_utils::msg::Bspline bspline;
     bspline.order = 3;
     bspline.start_time = info->start_time_;
+    bspline.planner_session = planner_session_;
     bspline.traj_id = info->traj_id_;
     bspline.goal_reference_traj_id = goal_reference_traj_id_;
     // Keep the existing message schema; future-time activation is no longer supported.
@@ -3193,6 +3195,7 @@ namespace ego_planner
     bspline.order = 3;
     bspline.start_time = info->start_time_;
     bspline.drone_id = planner_manager_->pp_.drone_id;
+    bspline.planner_session = planner_session_;
     bspline.traj_id = info->traj_id_;
     bspline.goal_reference_traj_id = goal_reference_traj_id_;
 
@@ -3594,6 +3597,7 @@ namespace ego_planner
     traj_utils::msg::Bspline bspline;
     bspline.order = 3;
     bspline.start_time = info->start_time_;
+    bspline.planner_session = planner_session_;
     bspline.traj_id = info->traj_id_;
     if (hold_yaw)
     {
