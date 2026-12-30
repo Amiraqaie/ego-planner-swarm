@@ -12,6 +12,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/ManageNextWaypoint.srv"
   "msg/GoalStatus.msg"
   "action/Scan360.action"
+  "action/ScanYaw.action"
   DEPENDENCIES geometry_msgs nav_msgs action_msgs
 )
 

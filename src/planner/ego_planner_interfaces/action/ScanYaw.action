@@ -1,0 +1,7 @@
+# Signed relative angle in radians, positive counterclockwise about map Z.
+float64 rotation_rad
+---
+float64 rotation_rad
+string message
+---
+float64 rotation_rad

@@ -10,6 +10,8 @@
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <ego_planner_interfaces/action/scan360.hpp>
+#include <ego_planner_interfaces/action/scan_yaw.hpp>
+#include <functional>
 #include <ego_planner_interfaces/msg/goal_status.hpp>
 #include <algorithm>
 #include <cmath>
@@ -58,7 +60,7 @@ double max_yaw_rate_;
 namespace
 {
 using Scan = ego_planner_interfaces::action::Scan360;
-using ScanHandle = rclcpp_action::ServerGoalHandle<Scan>;
+using ScanYaw = ego_planner_interfaces::action::ScanYaw;
 using SteadyClock = std::chrono::steady_clock;
 constexpr double full_turn = 6.283185307179586;
 constexpr double scan_turn = full_turn * 0.5;
@@ -74,7 +76,10 @@ struct ScanHold
 
 struct ActiveScan
 {
-  std::shared_ptr<ScanHandle> handle;
+  double target;
+  std::function<bool()> canceling;
+  std::function<void(double)> feedback;
+  std::function<void(double,const char *,bool)> finish;
   SteadyClock::time_point started;
   SteadyClock::time_point last_command;
   SteadyClock::time_point last_feedback;
@@ -101,17 +106,58 @@ void finishScan(const char *message, bool succeeded = false)
 {
   if (!active_scan)
     return;
-  auto handle = active_scan->handle;
-  auto result = std::make_shared<Scan::Result>();
-  result->rotation_rad = active_scan->measured_angle;
-  result->message = message;
+  auto scan = std::move(*active_scan);
   active_scan.reset();
-  if (handle->is_canceling())
-    handle->canceled(result);
-  else if (succeeded)
-    handle->succeed(result);
-  else
-    handle->abort(result);
+  scan.finish(scan.measured_angle,message,succeeded);
+}
+
+// Both interfaces share one reservation, position hold and odometry watchdog.
+template<class Action, class GetAngle>
+auto createScanServer(const rclcpp::Node::SharedPtr& node, const char* name, GetAngle angle)
+{
+  using Handle = rclcpp_action::ServerGoalHandle<Action>;
+  return rclcpp_action::create_server<Action>(
+      node, name,
+      [angle](const rclcpp_action::GoalUUID &, typename Action::Goal::ConstSharedPtr goal) {
+        const double turn = angle(*goal);
+        if (!std::isfinite(turn) || std::abs(turn) < 1e-6 || std::abs(turn) > full_turn)
+          return rclcpp_action::GoalResponse::REJECT;
+        px4_offboard_.poll();
+        const bool travelling = receive_traj_ &&
+            (rclcpp::Clock().now() - px4_offboard_.executionStart(start_time_)).seconds() < traj_duration_;
+        if (!px4_offboard_.ready() || !freshOdometry() || odom_speed > scan_max_speed ||
+            travelling || new_goal_pending || scan_reserved || active_scan)
+          return rclcpp_action::GoalResponse::REJECT;
+        if (receive_traj_ &&
+            (odom_position-traj_[0].evaluateDeBoorT(traj_duration_)).norm()>scan_max_drift)
+          return rclcpp_action::GoalResponse::REJECT;
+        scan_reserved = true;
+        return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+      },
+      [](const std::shared_ptr<Handle> &) { return rclcpp_action::CancelResponse::ACCEPT; },
+      [angle](const std::shared_ptr<Handle> &handle) {
+        scan_reserved = false;
+        const auto now = SteadyClock::now();
+        Eigen::Vector3d position = odom_position;
+        if (receive_traj_) position = traj_[0].evaluateDeBoorT(traj_duration_);
+        scan_hold = ScanHold{position, odom_yaw_};
+        active_scan = ActiveScan{
+          angle(*handle->get_goal()),
+          [handle]{return handle->is_canceling();},
+          [handle](double measured){
+            auto feedback = std::make_shared<typename Action::Feedback>();
+            feedback->rotation_rad = measured;
+            handle->publish_feedback(feedback);
+          },
+          [handle](double measured,const char *message,bool succeeded){
+            auto result = std::make_shared<typename Action::Result>();
+            result->rotation_rad = measured;
+            result->message = message;
+            if (handle->is_canceling()) handle->canceled(result);
+            else if (succeeded) handle->succeed(result);
+            else handle->abort(result);
+          }, now, now, now, odom_yaw_};
+      });
 }
 }  // namespace
 
@@ -478,34 +524,34 @@ void cmdCallback()
     {
       auto &scan = *active_scan;
       const auto now = SteadyClock::now();
-      if (scan.handle->is_canceling())
+      if (scan.canceling())
         finishScan("Scan canceled. Holding position.");
       else if (!freshOdometry())
         finishScan("Odometry became stale during the scan.");
       else if ((odom_position - pos).norm() > scan_max_drift)
         finishScan("Position drift exceeded the scan limit.");
       else if (std::chrono::duration<double>(now - scan.started).count() >
-               scan_turn / max_yaw_rate_ + 8.0)
+               std::abs(scan.target) / max_yaw_rate_ + 8.0)
         finishScan("Odometry did not confirm a complete turn before timeout.");
       else
       {
         const double dt = std::min(0.05, std::chrono::duration<double>(now - scan.last_command).count());
         scan.last_command = now;
-        scan.command_angle = std::min(scan_turn, scan.command_angle + max_yaw_rate_ * dt);
-        scan_hold->yaw = std::remainder(scan.start_yaw + scan.command_angle, full_turn);
-        if (scan.command_angle < scan_turn)
-          yaw_yawdot.second = max_yaw_rate_;
+        const double rate = std::copysign(max_yaw_rate_,scan.target);
+        const double magnitude = std::abs(scan.target);
+        scan.command_angle = std::min(magnitude, scan.command_angle + max_yaw_rate_ * dt);
+        scan_hold->yaw = std::remainder(scan.start_yaw + std::copysign(scan.command_angle,rate),full_turn);
+        if (scan.command_angle < magnitude)
+          yaw_yawdot.second = rate;
         if (now - scan.last_feedback >= std::chrono::milliseconds(200))
         {
-          auto feedback = std::make_shared<Scan::Feedback>();
-          feedback->rotation_rad = scan.measured_angle;
-          scan.handle->publish_feedback(feedback);
+          scan.feedback(scan.measured_angle);
           scan.last_feedback = now;
         }
-        if (scan.command_angle >= scan_turn &&
-            scan.measured_angle >= scan_turn - scan_yaw_tolerance &&
+        if (scan.command_angle >= magnitude &&
+            std::abs(scan.measured_angle - scan.target) <= scan_yaw_tolerance &&
             std::abs(std::remainder(odom_yaw_ - scan_hold->yaw, full_turn)) <= scan_yaw_tolerance)
-          finishScan("180-degree turn confirmed by odometry.", true);
+          finishScan("Yaw turn confirmed by odometry.", true);
       }
     }
     yaw_yawdot.first = scan_hold->yaw;
@@ -699,33 +745,10 @@ int main(int argc, char **argv)
     return 1;
   }
 
-  auto scan_server = rclcpp_action::create_server<Scan>(
-      node, "/ego/scan_360",
-      [](const rclcpp_action::GoalUUID &, Scan::Goal::ConstSharedPtr) {
-        px4_offboard_.poll();
-        const bool travelling = receive_traj_ &&
-            (rclcpp::Clock().now() - px4_offboard_.executionStart(start_time_)).seconds() < traj_duration_;
-        if (!px4_offboard_.ready() || !freshOdometry() || odom_speed > scan_max_speed ||
-            travelling || new_goal_pending || scan_reserved || active_scan)
-          return rclcpp_action::GoalResponse::REJECT;
-        if (receive_traj_ &&
-            (odom_position-traj_[0].evaluateDeBoorT(traj_duration_)).norm()>scan_max_drift)
-          return rclcpp_action::GoalResponse::REJECT;
-        scan_reserved = true;
-        return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-      },
-      [](const std::shared_ptr<ScanHandle> &) { return rclcpp_action::CancelResponse::ACCEPT; },
-      [](const std::shared_ptr<ScanHandle> &handle) {
-        scan_reserved = false;
-        const auto now = SteadyClock::now();
-        // Native navigation must resume from the same translation command,
-        // not an odometry-derived position introduced by a yaw-only scan.
-        Eigen::Vector3d hold_position = odom_position;
-        if (receive_traj_)
-          hold_position = traj_[0].evaluateDeBoorT(traj_duration_);
-        scan_hold = ScanHold{hold_position, odom_yaw_};
-        active_scan = ActiveScan{handle, now, now, now, odom_yaw_};
-      });
+  auto scan_server = createScanServer<Scan>(node, "/ego/scan_360",
+      [](const Scan::Goal &){ return scan_turn; });
+  auto yaw_server = createScanServer<ScanYaw>(node, "/ego/scan_yaw",
+      [](const ScanYaw::Goal &goal){ return goal.rotation_rad; });
 
   last_yaw_ = 0.0;
   last_yaw_dot_ = 0.0;
