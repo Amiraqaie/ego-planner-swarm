@@ -36,7 +36,11 @@ int main() {
   assert(!space.valid(edge,inward,bounds));
   assert(space.valid(edge,inward,bounds,&edge_mask));
   assert(!space.valid(edge,P(1.05,.72,.05),bounds,&edge_mask));
-  assert(!space.valid(P(1.05,.58,.05),inward,bounds,&edge_mask));
+  const P jitter(1.05,.551,.05);
+  assert(!space.valid(jitter,inward,bounds,&edge_mask));
+  assert(space.footprintClear(jitter,edge_mask));
+  assert(space.valid(edge,inward,bounds,&edge_mask));
+  assert(!space.footprintClear(P(1.05,.85,.05),edge_mask));
   tree.updateNode(octomap::point3d(1.05,.75,.05),true)->setLogOdds(3);
   assert(!space.valid(edge,inward,bounds,&edge_mask));
   tree.updateNode(octomap::point3d(.45,.05,.05),true)->setLogOdds(3);

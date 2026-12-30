@@ -2540,18 +2540,34 @@ namespace ego_planner
     const auto allowed = [&](const auto &p){ return map->recoveryBounds(p,escape_limits_.body); };
     if (escape_end_) {
       auto &local = planner_manager_->local_data_;
-      const double t = (rclcpp::Clock().now()-local.start_time_).seconds();
-      const Eigen::Vector3d command = local.position_traj_.evaluateDeBoorT(std::clamp(t,0.,local.duration_));
+      const auto wall = rclcpp::Clock().now();
+      const double t = (wall-local.start_time_).seconds();
       if (!map->isKnownFreePosition(*escape_end_))
         return fail("Escape endpoint is no longer known free.");
+      const auto &contacts = escape_contacts_.value();
+      if (!allowed(odom_pos_) || !space.footprintClear(odom_pos_,contacts))
+        return fail("New obstacle or unknown space at measured recovery position.");
+
+      // Only the active trajectory server command defines the remaining
+      // corridor. Allow the previous hold to drain after publishing the exit.
+      if (!trace_cmd_ || trace_cmd_->trajectory_id != local.traj_id_ ||
+          rclcpp::Time(trace_cmd_->header.stamp, RCL_SYSTEM_TIME) < local.start_time_) {
+        if (t >= limits.odom_timeout) return fail("Missing trajectory server recovery command.");
+        if (!space.valid(contacts.origin,*escape_end_,allowed,&contacts))
+          return fail("Escape corridor blocked before first command.");
+        return true;
+      }
+      const double age = (wall-rclcpp::Time(trace_cmd_->header.stamp,RCL_SYSTEM_TIME)).seconds();
+      if (age < 0 || age > limits.odom_timeout)
+        return fail("Stale trajectory server recovery command.");
+      const auto &position = trace_cmd_->position;
+      const Eigen::Vector3d command(position.x,position.y,position.z);
       const double error = (command-odom_pos_).norm();
       if (!std::isfinite(error) || error > limits.tracking_error_radius)
         return fail("Escape tracking error " + std::to_string(error) + " m exceeds " +
                     std::to_string(limits.tracking_error_radius) + " m.");
-      if (!space.valid(command,*escape_end_,allowed,&escape_contacts_.value()))
+      if (!space.valid(command,*escape_end_,allowed,&contacts))
         return fail("Escape corridor from the commanded position is unsafe.");
-      if (!space.valid(odom_pos_,*escape_end_,allowed,&escape_contacts_.value()))
-        return fail("Escape corridor from the measured position is unsafe.");
       if (t >= local.duration_ + limits.settling_timeout)
         return fail("Escape settling timeout reached.");
       if (t < local.duration_ || (odom_pos_-*escape_end_).norm()>limits.arrival_tolerance) return true;

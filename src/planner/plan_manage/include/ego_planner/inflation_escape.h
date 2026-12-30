@@ -95,6 +95,12 @@ public:
       : tree(map), threshold(free_probability), body(radius),
         step(std::min(0.02, map.getResolution()/2)) {}
 
+  // Check only the current footprint against unmasked hazards. SLAM jitter
+  // is not a request to fly a new line from the measured pose to the exit.
+  bool footprintClear(const Point &p, const Overlap &mask) const {
+    return p.allFinite() && mask.resolution == tree.getResolution() && clearance(p,&mask)>=0;
+  }
+
   template<class Allowed>
   bool valid(const Point &from, const Point &to, Allowed allowed, const Overlap *mask=nullptr) const {
     if (!from.allFinite() || !to.allFinite() || step < 0.005) return false;
