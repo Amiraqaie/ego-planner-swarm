@@ -27,24 +27,32 @@ class EscapeSpace {
   double threshold, body, step;
 
 public:
-  // Snapshot of occupied cells in the starting body. Never expand this as
+  // Snapshot of contacts in the starting body. Never expand this as
   // odometry moves, or carve the planning map. Keys use the native grid.
   struct Overlap {
     Point origin;
     double resolution;
-    std::vector<Eigen::Vector3i> cells;
+    struct Contact { Eigen::Vector3i id; bool occupied; };
+    std::vector<Contact> cells;
   };
   Overlap contacts(const Point &start) const {
     const double r = tree.getResolution();
     Overlap mask{start,r,{}};
+    const auto *here = tree.search(start.x(),start.y(),start.z());
+    if (!here || (!tree.isNodeOccupied(here) && here->getOccupancy()>threshold)) return mask;
     const int n = int(std::ceil(body/r))+1;
     const Eigen::Vector3i base = (start.array()/r).floor().cast<int>();
     for (int x=-n;x<=n;++x) for (int y=-n;y<=n;++y) for (int z=-n;z<=n;++z) {
       const Eigen::Vector3i id = base+Eigen::Vector3i(x,y,z);
       const Point c = (id.cast<double>().array()+.5)*r;
-      if ((c-start).squaredNorm()>body*body) continue;
+      const double d2 = ((c-start).cwiseAbs().array()-.5*r).max(0.).square().sum();
+      if (d2>body*body) continue;
       const auto *cell = tree.search(c.x(),c.y(),c.z());
-      if (cell && tree.isNodeOccupied(cell)) mask.cells.push_back(id);
+      const bool occupied = cell && tree.isNodeOccupied(cell);
+      // An existing unknown contact can only be shed, never entered.
+      if ((occupied && (c-start).squaredNorm()<=body*body) ||
+          (!occupied && d2>0 && (!cell || cell->getOccupancy()>threshold)))
+        mask.cells.push_back({id,occupied});
     }
     return mask;
   }
@@ -71,10 +79,9 @@ private:
           const auto *cell = tree.search(center.x(),center.y(),center.z());
           if (!cell || cell->getOccupancy() > threshold) {
             const bool occupied = cell && tree.isNodeOccupied(cell);
-            if (occupied && mask && mask->resolution == r &&
-                (mask->origin-center).squaredNorm() <= body*body &&
-                std::find(mask->cells.begin(),mask->cells.end(),Eigen::Vector3i(x,y,z)) != mask->cells.end())
-              continue;
+            if (mask && mask->resolution == r && std::any_of(mask->cells.begin(),mask->cells.end(),
+                [&](const auto &contact){ return contact.occupied==occupied &&
+                    contact.id==Eigen::Vector3i(x,y,z); })) continue;
             const double required = occupied ? minimum : padded;
             if (d2 <= required*required) return -1;
             if (occupied) best = std::sqrt(d2);
@@ -95,11 +102,15 @@ public:
       // Only retreat from contacts. A segment cannot cut deeper into a
       // wall or end inside the mask, even after tracking deviations.
       if (mask->resolution != tree.getResolution() || clearance(to) < 0) return false;
-      for (const auto &id : mask->cells) {
-        const Point c = (id.cast<double>().array()+.5)*mask->resolution;
+      for (const auto &contact : mask->cells) {
+        const Point c = (contact.id.cast<double>().array()+.5)*mask->resolution;
         const Point delta = from-c;
         const Point outward = delta-delta.cwiseMax(-.5*mask->resolution).cwiseMin(.5*mask->resolution);
         if (outward.dot(to-from) < -1e-8) return false;
+        if (!contact.occupied) {
+          const double initial = ((mask->origin-c).cwiseAbs().array()-.5*mask->resolution).max(0.).square().sum();
+          if (outward.squaredNorm()+1e-8 < initial) return false;
+        }
       }
     }
     const int n = std::max(1, int(std::ceil((to-from).norm()/step)));
