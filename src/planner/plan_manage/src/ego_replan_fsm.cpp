@@ -148,9 +148,6 @@ namespace ego_planner
     /* callback*/
     // Default callback group: read the same grid and FSM state as recovery.
     flight_trace_ = node_->create_publisher<std_msgs::msg::String>("/ego/flight_trace", rclcpp::SensorDataQoS());
-    trace_cmd_sub_ = node_->create_subscription<quadrotor_msgs::msg::PositionCommand>(
-        "/position_cmd", rclcpp::SensorDataQoS().keep_last(1),
-        [this](quadrotor_msgs::msg::PositionCommand::ConstSharedPtr cmd){ trace_cmd_ = cmd; });
     diagnostics_timer_ = node_->create_wall_timer(std::chrono::milliseconds(100), [this]{ traceFlight(); });
     exec_timer_ = node_->create_wall_timer(std::chrono::milliseconds(10),
                                            std::bind(&EGOReplanFSM::execFSMCallback, this));
@@ -161,6 +158,11 @@ namespace ego_planner
     odometry_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     rclcpp::SubscriptionOptions odometry_options;
     odometry_options.callback_group = odometry_group_;
+    // Keep commands fresh even when a large OctoMap blocks the FSM group.
+    trace_cmd_sub_ = node_->create_subscription<quadrotor_msgs::msg::PositionCommand>(
+        "/position_cmd", rclcpp::SensorDataQoS().keep_last(1),
+        [this](quadrotor_msgs::msg::PositionCommand::ConstSharedPtr cmd){ std::atomic_store(&trace_cmd_, cmd); },
+        odometry_options);
     odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
         "odom_world",
         1,
@@ -2426,12 +2428,13 @@ namespace ego_planner
     out << R"(,"measured":)"; describe(odom_pos_,true);
     if (last_trace_odom_) { out << R"(,"previous_measured_now":)"; describe(*last_trace_odom_,false); }
     last_trace_odom_ = odom_pos_;
-    if (trace_cmd_) {
-      const auto &p = trace_cmd_->position;
+    const auto server_cmd = std::atomic_load(&trace_cmd_);
+    if (server_cmd) {
+      const auto &p = server_cmd->position;
       const Eigen::Vector3d cmd(p.x,p.y,p.z);
       if (cmd.allFinite()) {
-        out << R"(,"trajectory_id":)" << trace_cmd_->trajectory_id
-            << R"(,"command_ns":)" << rclcpp::Time(trace_cmd_->header.stamp).nanoseconds()
+        out << R"(,"trajectory_id":)" << server_cmd->trajectory_id
+            << R"(,"command_ns":)" << rclcpp::Time(server_cmd->header.stamp).nanoseconds()
             << R"(,"tracking_error_m":)" << (cmd-odom_pos_).norm() << R"(,"command":)";
         describe(cmd,true);
         if (last_trace_cmd_) { out << R"(,"previous_command_now":)"; describe(*last_trace_cmd_,false); }
@@ -2550,17 +2553,18 @@ namespace ego_planner
 
       // Only the active trajectory server command defines the remaining
       // corridor. Allow the previous hold to drain after publishing the exit.
-      if (!trace_cmd_ || trace_cmd_->trajectory_id != local.traj_id_ ||
-          rclcpp::Time(trace_cmd_->header.stamp, RCL_SYSTEM_TIME) < local.start_time_) {
+      const auto server_cmd = std::atomic_load(&trace_cmd_);
+      if (!server_cmd || server_cmd->trajectory_id != local.traj_id_ ||
+          rclcpp::Time(server_cmd->header.stamp, RCL_SYSTEM_TIME) < local.start_time_) {
         if (t >= limits.odom_timeout) return fail("Missing trajectory server recovery command.");
         if (!space.valid(contacts.origin,*escape_end_,allowed,&contacts))
           return fail("Escape corridor blocked before first command.");
         return true;
       }
-      const double age = (wall-rclcpp::Time(trace_cmd_->header.stamp,RCL_SYSTEM_TIME)).seconds();
+      const double age = (wall-rclcpp::Time(server_cmd->header.stamp,RCL_SYSTEM_TIME)).seconds();
       if (age < 0 || age > limits.odom_timeout)
         return fail("Stale trajectory server recovery command.");
-      const auto &position = trace_cmd_->position;
+      const auto &position = server_cmd->position;
       const Eigen::Vector3d command(position.x,position.y,position.z);
       const double error = (command-odom_pos_).norm();
       if (!std::isfinite(error) || error > limits.tracking_error_radius)
