@@ -32,6 +32,21 @@ int main() {
   tree.updateNode(octomap::point3d(.45,.05,.05),true)->setLogOdds(3);
   assert(!space.valid(start,*exit,bounds));
   assert(!space.valid(start,P(1.,0,0),bounds));
+  // An isolated occupied start can be left, without erasing it or
+  // treating new obstacles along the exit as part of the aircraft.
+  const P trapped(.85,.05,.05);
+  tree.updateNode(octomap::point3d(.85,.05,.05),true)->setLogOdds(3);
+  auto mask=space.contacts(trapped);
+  auto clear=[&](const P &p){return (p-trapped).norm()>.21;};
+  assert(!space.find(trapped,config,bounds,clear));
+  auto recovered=space.find(trapped,config,bounds,clear,&mask);
+  assert(recovered && space.valid(trapped,*recovered,bounds,&mask));
+  assert(!space.valid(trapped,trapped,bounds,&mask));
+  assert(!space.valid(trapped,P(.45,.05,.05),bounds,&mask));
+  const P obstacle=(trapped+*recovered)*.5;
+  tree.updateNode(octomap::point3d(obstacle.x(),obstacle.y(),obstacle.z()),true)->setLogOdds(3);
+  assert(!space.valid(trapped,*recovered,bounds,&mask));
+  assert(!space.valid(trapped,P(.85,.65,.05),bounds,&mask));
   for (double d : {.1,.25,.5}) {
     const double dt = escapeKnot(d,config.speed,config.acceleration);
     assert(d/dt<=config.speed+1e-8 && d/(dt*dt)<=config.acceleration+1e-8);

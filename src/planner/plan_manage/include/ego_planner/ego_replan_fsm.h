@@ -2,6 +2,8 @@
 #define _REBO_REPLAN_FSM_H_
 
 #include <std_srvs/srv/trigger.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <quadrotor_msgs/msg/position_command.hpp>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -118,6 +120,7 @@ namespace ego_planner
     EscapeLimits escape_limits_;
     bool escape_enabled_ = false, recovering_ = false;
     std::optional<Eigen::Vector3d> escape_end_;
+    std::optional<EscapeSpace::Overlap> escape_contacts_;
     std::chrono::steady_clock::time_point escape_since_, map_received_;
     size_t escape_revision_ = 0;
     double measuredYaw() const;
@@ -294,7 +297,12 @@ namespace ego_planner
 
     /* ROS utils */
     rclcpp::Node::SharedPtr node_;
-    rclcpp::TimerBase::SharedPtr exec_timer_, safety_timer_;
+    rclcpp::TimerBase::SharedPtr exec_timer_, safety_timer_, diagnostics_timer_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr flight_trace_;
+    rclcpp::Subscription<quadrotor_msgs::msg::PositionCommand>::SharedPtr trace_cmd_sub_;
+    quadrotor_msgs::msg::PositionCommand::ConstSharedPtr trace_cmd_;
+    std::optional<Eigen::Vector3d> last_trace_cmd_, last_trace_odom_;
+    void traceFlight();
 
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr waypoint_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr waypoint_3d_sub_, floor_handoff_sub_;

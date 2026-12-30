@@ -146,6 +146,12 @@ namespace ego_planner
     px4_offboard_.init(*node_, [this]() { cancelOffboardGoal(); });
 
     /* callback*/
+    // Default callback group: read the same grid and FSM state as recovery.
+    flight_trace_ = node_->create_publisher<std_msgs::msg::String>("/ego/flight_trace", rclcpp::SensorDataQoS());
+    trace_cmd_sub_ = node_->create_subscription<quadrotor_msgs::msg::PositionCommand>(
+        "/position_cmd", rclcpp::SensorDataQoS().keep_last(1),
+        [this](quadrotor_msgs::msg::PositionCommand::ConstSharedPtr cmd){ trace_cmd_ = cmd; });
+    diagnostics_timer_ = node_->create_wall_timer(std::chrono::milliseconds(100), [this]{ traceFlight(); });
     exec_timer_ = node_->create_wall_timer(std::chrono::milliseconds(10),
                                            std::bind(&EGOReplanFSM::execFSMCallback, this));
 
@@ -2370,6 +2376,74 @@ namespace ego_planner
     return true;
   }
 
+  void EGOReplanFSM::traceFlight()
+  {
+    if (!flight_trace_->get_subscription_count() || !have_odom_ || !latest_odom_received_) return;
+    auto map = planner_manager_->grid_map_;
+    if (!map || map->waitingForOctomap()) return;
+    const auto now = std::chrono::steady_clock::now();
+    auto age = [now](auto t){ return std::chrono::duration<double>(now-t).count(); };
+    const double r = map->getResolution();
+    if (!(r>0)) return;
+    const auto tree = map->recoveryTree();
+    // Bound the diagnostic scan to 21^3 cells per position at most.
+    const int n = int(std::min(10., std::ceil(1./r)));
+    std::ostringstream out;
+    out << std::setprecision(9) << R"({"sample_ns":)" << rclcpp::Clock().now().nanoseconds()
+        << R"(,"map_revision":)" << map->planningRevision() << R"(,"resolution_m":)" << r
+        << R"(,"map_age_s":)" << age(map_received_) << R"(,"odom_age_s":)" << age(*latest_odom_received_)
+        << R"(,"search_radius_m":)" << n*r << R"(,"recovering":)" << recovering_
+        << R"(,"speed_mps":)" << odom_vel_.norm();
+    auto xyz = [&](const Eigen::Vector3d &p){ out << '[' << p.x() << ',' << p.y() << ',' << p.z() << ']'; };
+    auto describe = [&](const Eigen::Vector3d &p, bool nearest){
+      out << R"({"xyz":)"; xyz(p);
+      out << R"(,"occupied":)" << map->getOccupancy(p) << R"(,"blocked":)" << map->getInflateOccupancy(p)
+          << R"(,"unknown":)" << map->isUnseen(p);
+      if (tree && map->isInMap(p)) {
+        auto cell = tree->search(p.x(),p.y(),p.z());
+        if (cell) out << R"(,"octomap_probability":)" << cell->getOccupancy();
+      }
+      if (nearest && map->isInMap(p)) {
+        Eigen::Vector3i base;
+        map->posToIndex(p,base);
+        double best = n*r;
+        std::optional<Eigen::Vector3d> hit;
+        for (int x=-n;x<=n;++x) for (int y=-n;y<=n;++y) for (int z=-n;z<=n;++z) {
+          const Eigen::Vector3i id = base+Eigen::Vector3i(x,y,z);
+          if (map->getOccupancy(id)!=1) continue;
+          Eigen::Vector3d center;
+          map->indexToPos(id,center);
+          const double d = ((p-center).cwiseAbs().array()-.5*r).max(0.).matrix().norm();
+          if (d<best) { best=d; hit=center; }
+        }
+        if (hit) {
+          out << R"(,"nearest_voxel":)"; xyz(*hit);
+          out << R"(,"clearance_m":)" << best;
+        } else out << R"(,"clearance_m":null)";
+      }
+      out << '}';
+    };
+    out << R"(,"measured":)"; describe(odom_pos_,true);
+    if (last_trace_odom_) { out << R"(,"previous_measured_now":)"; describe(*last_trace_odom_,false); }
+    last_trace_odom_ = odom_pos_;
+    if (trace_cmd_) {
+      const auto &p = trace_cmd_->position;
+      const Eigen::Vector3d cmd(p.x,p.y,p.z);
+      if (cmd.allFinite()) {
+        out << R"(,"trajectory_id":)" << trace_cmd_->trajectory_id
+            << R"(,"command_ns":)" << rclcpp::Time(trace_cmd_->header.stamp).nanoseconds()
+            << R"(,"tracking_error_m":)" << (cmd-odom_pos_).norm() << R"(,"command":)";
+        describe(cmd,true);
+        if (last_trace_cmd_) { out << R"(,"previous_command_now":)"; describe(*last_trace_cmd_,false); }
+        last_trace_cmd_ = cmd;
+      }
+    }
+    out << '}';
+    std_msgs::msg::String msg;
+    msg.data=out.str();
+    flight_trace_->publish(msg);
+  }
+
   double EGOReplanFSM::measuredYaw() const
   {
     const auto q = odom_orient_.normalized();
@@ -2386,11 +2460,12 @@ namespace ego_planner
       const GridMap::Ptr &map, const Eigen::Vector3d &p) const
   {
     const auto tree = map->recoveryTree();
-    if (!tree || map->getOccupancy(p) != 0) return {};
+    if (!tree || !p.allFinite()) return {};
     EscapeSpace space(*tree, map->recoveryFreeProbability(), escape_limits_.body);
+    const auto contacts = space.contacts(p);
     return space.find(p, escape_limits_,
       [&](const auto &q){ return map->recoveryBounds(q, escape_limits_.body); },
-      [&](const auto &q){ return map->isKnownFreePosition(q); });
+      [&](const auto &q){ return map->isKnownFreePosition(q); }, &contacts);
   }
 
   void EGOReplanFSM::abortEscape(const std::string &reason)
@@ -2458,7 +2533,7 @@ namespace ego_planner
     const auto tree = map->recoveryTree();
     if (!tree || !planner_manager_->swarm_trajs_buf_.empty())
       return fail("Recovery requires a raw OctoMap and single-vehicle operation.");
-    if (std::chrono::duration<double>(now-escape_since_).count() >= escape_limits_.timeout)
+    if (!escape_end_ && std::chrono::duration<double>(now-escape_since_).count() >= escape_limits_.timeout)
       return fail("Recovery timed out. Check clearance and tracking.");
     const bool settled = odom_vel_.norm() < limits.settled_velocity;
     EscapeSpace space(*tree, map->recoveryFreeProbability(), escape_limits_.body);
@@ -2473,9 +2548,9 @@ namespace ego_planner
       if (!std::isfinite(error) || error > limits.tracking_error_radius)
         return fail("Escape tracking error " + std::to_string(error) + " m exceeds " +
                     std::to_string(limits.tracking_error_radius) + " m.");
-      if (!space.valid(command,*escape_end_,allowed))
+      if (!space.valid(command,*escape_end_,allowed,&escape_contacts_.value()))
         return fail("Escape corridor from the commanded position is unsafe.");
-      if (!space.valid(odom_pos_,*escape_end_,allowed))
+      if (!space.valid(odom_pos_,*escape_end_,allowed,&escape_contacts_.value()))
         return fail("Escape corridor from the measured position is unsafe.");
       if (t >= local.duration_ + limits.settling_timeout)
         return fail("Escape settling timeout reached.");
@@ -2497,13 +2572,17 @@ namespace ego_planner
     }
     if (escape_end_) return true;
     const auto generation = px4_offboard_.generation();
-    escape_end_ = escapePoint(map,odom_pos_);
+    escape_contacts_ = space.contacts(odom_pos_);
+    escape_end_ = space.find(odom_pos_, limits, allowed,
+      [&](const auto &q){ return map->isKnownFreePosition(q); }, &*escape_contacts_);
     if (!escape_end_) return fail("No exit with sufficient verified body clearance. Holding.");
     const auto &pp = planner_manager_->pp_;
     const double dt = escapeKnot((*escape_end_-odom_pos_).norm(),
         std::min(pp.max_vel_,escape_limits_.speed), std::min(pp.max_acc_,escape_limits_.acceleration));
-    if (!(pp.max_vel_>0 && pp.max_acc_>0 && dt>0) ||
-        3*dt + std::chrono::duration<double>(now-escape_since_).count() >= escape_limits_.timeout)
+    // Bound the initial hold/search separately from the verified motion.
+    // Once published, the spline duration plus settling_timeout bounds execution.
+    if (!(pp.max_vel_>0 && pp.max_acc_>0 && dt>0 && std::isfinite(dt)) ||
+        std::chrono::duration<double>(std::chrono::steady_clock::now()-escape_since_).count() >= limits.timeout)
       return fail("Escape exceeds the configured time or motion limits.");
     Eigen::MatrixXd cp(3,6);
     cp.leftCols(3).colwise() = odom_pos_;
