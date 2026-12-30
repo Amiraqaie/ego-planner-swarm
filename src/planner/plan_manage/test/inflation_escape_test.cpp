@@ -29,6 +29,16 @@ int main() {
   assert(!space.valid(*exit,start,bounds));
   assert(!space.valid(start,P(.5,0,.41),bounds));
   assert(!space.find(start,config,bounds,[](const P &){return false;}));
+  // The starting footprint straddles the unknown map edge. Retreat
+  // toward observed space only. Never accept a newly occupied contact.
+  const P edge(1.05,.55,.05), inward(1.05,.25,.05);
+  auto edge_mask=space.contacts(edge);
+  assert(!space.valid(edge,inward,bounds));
+  assert(space.valid(edge,inward,bounds,&edge_mask));
+  assert(!space.valid(edge,P(1.05,.72,.05),bounds,&edge_mask));
+  assert(!space.valid(P(1.05,.58,.05),inward,bounds,&edge_mask));
+  tree.updateNode(octomap::point3d(1.05,.75,.05),true)->setLogOdds(3);
+  assert(!space.valid(edge,inward,bounds,&edge_mask));
   tree.updateNode(octomap::point3d(.45,.05,.05),true)->setLogOdds(3);
   assert(!space.valid(start,*exit,bounds));
   assert(!space.valid(start,P(1.,0,0),bounds));
@@ -47,16 +57,6 @@ int main() {
   tree.updateNode(octomap::point3d(obstacle.x(),obstacle.y(),obstacle.z()),true)->setLogOdds(3);
   assert(!space.valid(trapped,*recovered,bounds,&mask));
   assert(!space.valid(trapped,P(.85,.65,.05),bounds,&mask));
-  // The starting footprint straddles the unknown map edge. Retreat
-  // toward observed space only. Never accept a newly occupied contact.
-  const P edge(1.05,.55,.05), inward(1.05,.25,.05);
-  auto edge_mask=space.contacts(edge);
-  assert(!space.valid(edge,inward,bounds));
-  assert(space.valid(edge,inward,bounds,&edge_mask));
-  assert(!space.valid(edge,P(1.05,.72,.05),bounds,&edge_mask));
-  assert(!space.valid(P(1.05,.58,.05),inward,bounds,&edge_mask));
-  tree.updateNode(octomap::point3d(1.05,.75,.05),true)->setLogOdds(3);
-  assert(!space.valid(edge,inward,bounds,&edge_mask));
   for (double d : {.1,.25,.5}) {
     const double dt = escapeKnot(d,config.speed,config.acceleration);
     assert(d/dt<=config.speed+1e-8 && d/(dt*dt)<=config.acceleration+1e-8);

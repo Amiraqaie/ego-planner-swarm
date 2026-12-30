@@ -108,6 +108,8 @@ public:
         const Point outward = delta-delta.cwiseMax(-.5*mask->resolution).cwiseMin(.5*mask->resolution);
         if (outward.dot(to-from) < -1e-8) return false;
         if (!contact.occupied) {
+          const auto *cell = tree.search(c.x(),c.y(),c.z());
+          if (cell && tree.isNodeOccupied(cell)) return false;
           const double initial = ((mask->origin-c).cwiseAbs().array()-.5*mask->resolution).max(0.).square().sum();
           if (outward.squaredNorm()+1e-8 < initial) return false;
         }
