@@ -2543,6 +2543,7 @@ namespace ego_planner
     const auto allowed = [&](const auto &p){ return map->recoveryBounds(p,escape_limits_.body); };
     if (escape_end_) {
       auto &local = planner_manager_->local_data_;
+      const auto server_cmd = std::atomic_load(&trace_cmd_);
       const auto wall = rclcpp::Clock().now();
       const double t = (wall-local.start_time_).seconds();
       if (!map->isKnownFreePosition(*escape_end_))
@@ -2553,7 +2554,6 @@ namespace ego_planner
 
       // Only the active trajectory server command defines the remaining
       // corridor. Allow the previous hold to drain after publishing the exit.
-      const auto server_cmd = std::atomic_load(&trace_cmd_);
       if (!server_cmd || server_cmd->trajectory_id != local.traj_id_ ||
           rclcpp::Time(server_cmd->header.stamp, RCL_SYSTEM_TIME) < local.start_time_) {
         if (t >= limits.odom_timeout) return fail("Missing trajectory server recovery command.");
